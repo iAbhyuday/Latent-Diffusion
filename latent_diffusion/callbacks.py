@@ -231,12 +231,18 @@ class WandbWatch(pl.Callback):
 
     def __init__(self, log: str = "gradients", log_freq: int = 1000, log_graph: bool = False):
         super().__init__()
-        self.log, self.log_freq, self.log_graph = log, log_freq, log_graph
+        self.log_mode, self.log_freq, self.log_graph = log, log_freq, log_graph
 
     def on_fit_start(self, trainer, pl_module):
-        if isinstance(trainer.logger, WandbLogger):
-            trainer.logger.watch(pl_module, log=self.log, log_freq=self.log_freq,
+        if not isinstance(trainer.logger, WandbLogger):
+            return
+        try:
+            trainer.logger.watch(pl_module, log=self.log_mode, log_freq=self.log_freq,
                                  log_graph=self.log_graph)
+        except (ValueError, TypeError) as err:
+            # Histograms are optional: never let a wandb API change stop training
+            # (seen on Kaggle with wandb 0.28: ValueError for log="gradients").
+            rank_zero_warn(f"W&B gradient histograms disabled: {err}")
 
 
 class HubCheckpointUpload(pl.Callback):
