@@ -1,0 +1,17 @@
+# Overlay for Kaggle's "GPU T4 x2" accelerator: two 16 GB NVIDIA T4s, 4 CPU
+# cores, about 29 GB RAM. Listed after an experiment config:
+#   base: [../coco17-kl.yaml, _t4x2.yaml]
+# Batch sizes in the Kaggle configs are per GPU; the effective batch is
+# batch_size x 2 GPUs (x grad_acc_steps for the VAE).
+base: _paths.yaml
+
+trainer:
+  accelerator: gpu
+  devices: 2
+  strategy: ddp                # one process per GPU; launch as a script (`!python main.py ...`)
+  precision: 16-mixed          # T4 (Turing) has no bf16
+
+data:
+  params:
+    num_workers: 2             # per GPU process: 2 x 2 = Kaggle's 4 CPU cores
+    persistent_workers: true

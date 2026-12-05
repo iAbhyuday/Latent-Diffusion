@@ -1,0 +1,19 @@
+# Encode the Kaggle stage-1 subset (with flips) for stage 2, on one T4.
+#   !python main.py infer -c configs/kaggle/encode-coco17-train.yaml
+base: [../inference/encode.yaml, _paths.yaml]
+name: kaggle-encode-coco17       # only used by the shared paths file
+
+inference:
+  checkpoint: ${first_stage_checkpoint}
+  output_dir: ${latents_dir}/train
+  device: cuda
+  precision: 16
+  batch_size: 128
+  num_workers: 4
+  flip: true                   # 20k images -> 40k latents
+  latent_dtype: float16
+
+input:
+  params:
+    root: "${coco_root}/train2017"
+    max_images: 20000          # same subset as configs/kaggle/coco17-kl.yaml

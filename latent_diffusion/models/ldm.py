@@ -262,10 +262,10 @@ class LatentDiffusion(pl.LightningModule):
         for step in self.val_timesteps:
             t = torch.full((latents.shape[0],), step, device=latents.device, dtype=torch.long)
             loss = self.diffusion_loss(latents, noise, t, cond).mean()
-            self.log(f"val_loss_t{step}", loss, on_epoch=True)
+            self.log(f"val_loss_t{step}", loss, on_epoch=True, sync_dist=True)
             losses.append(loss)
         val_loss = torch.stack(losses).mean()
-        self.log("val_loss", val_loss, on_epoch=True, prog_bar=True)
+        self.log("val_loss", val_loss, on_epoch=True, prog_bar=True, sync_dist=True)
         return val_loss
 
     # ---- sampling --------------------------------------------------------------

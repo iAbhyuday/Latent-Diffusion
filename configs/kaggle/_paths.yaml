@@ -1,0 +1,16 @@
+# Kaggle notebook paths, shared by the Kaggle training and encode configs.
+# Inputs (datasets) are read-only under /kaggle/input; everything written goes
+# to /kaggle/working, which is kept as notebook output when the session ends
+# (up to 20 GB). Each path can be overridden with the env var shown.
+
+# COCO 2017 as attached by the Kaggle dataset "awsaf49/coco-2017-dataset"
+# (train2017/, val2017/, annotations/). Another COCO dataset: set COCO_ROOT.
+coco_root: ${env:COCO_ROOT,/kaggle/input/coco-2017-dataset/coco2017}
+captions_dir: ${coco_root}/annotations
+
+data_root: ${env:DATA_ROOT,/kaggle/working/data}
+output_dir: ${env:OUTPUT_ROOT,/kaggle/working/runs}/${name}
+
+# Stage 2 reads latents encoded in the same session from the stage-1 run
+latents_dir: ${env:LATENTS_DIR,/kaggle/working/latents/coco17-kl}
+first_stage_checkpoint: ${env:FIRST_STAGE_CKPT,/kaggle/working/runs/kaggle-coco17-kl/checkpoints/last.ckpt}

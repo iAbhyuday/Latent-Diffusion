@@ -1,0 +1,20 @@
+# Stage 2 test run on Kaggle T4 x2: caption-conditioned latent diffusion on
+# the same latents, with COCO captions. Downloads CLIP ViT-L/14 (~1.7 GB) on
+# first use, so the notebook needs internet.
+#   !python main.py fit -c configs/kaggle/ldm-coco17-kl-text.yaml
+base: [../ldm/coco17-kl-text.yaml, _t4x2.yaml]
+name: kaggle-ldm-coco17-kl-text
+
+data:
+  params:
+    batch_size: 64             # per GPU: effective 128
+
+trainer:
+  max_epochs: 20
+
+callbacks:
+  samples:
+    params: {every_n_epochs: 2}
+
+logger:
+  params: {tags: [coco17, ldm, text, kaggle]}

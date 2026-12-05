@@ -109,9 +109,13 @@ def test_instantiate_and_supported_kwargs():
 
 
 ALL_CONFIGS = sorted(glob.glob(os.path.join(REPO, "configs", "**", "*.yaml"), recursive=True))
-# Files under configs/_base/ are partial (inherited via `base:`), not runnable on their own
-RUNNABLE_CONFIGS = [p for p in ALL_CONFIGS if f"{os.sep}_base{os.sep}" not in p]
-TRAINING_CONFIGS = [p for p in RUNNABLE_CONFIGS if f"{os.sep}inference{os.sep}" not in p]
+# Partial files (configs/_base/*, and any file whose name starts with "_", like
+# configs/kaggle/_t4x2.yaml) are only inherited via `base:`, not run on their own
+RUNNABLE_CONFIGS = [p for p in ALL_CONFIGS
+                    if f"{os.sep}_base{os.sep}" not in p and not os.path.basename(p).startswith("_")]
+# Training configs have a model to fit; inference configs (configs/inference/*,
+# configs/kaggle/encode-*) have an `inference:` section instead
+TRAINING_CONFIGS = [p for p in RUNNABLE_CONFIGS if "inference" not in load_config(p)]
 
 
 @pytest.mark.parametrize("path", RUNNABLE_CONFIGS)

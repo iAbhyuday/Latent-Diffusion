@@ -1,0 +1,32 @@
+# Stage 1 test run on Kaggle T4 x2: coco17-kl on a 20k-image COCO subset for
+# 5 epochs, with the GAN switched on early so both phases are exercised.
+#   !python main.py fit -c configs/kaggle/coco17-kl.yaml
+# Remove the max_images limits (and raise max_epochs) for a full run.
+base: [../coco17-kl.yaml, _t4x2.yaml]
+name: kaggle-coco17-kl
+
+model:
+  params:
+    grad_acc_steps: 2          # 16 per GPU x 2 GPUs x 2 = effective batch 64, as lr 2.9e-4 assumes
+    disc_start: 1000           # generator steps (~3 of 5 epochs); the full config uses 10000
+
+data:
+  params:
+    batch_size: 16             # per GPU
+    val_batch_size: 16
+    train:
+      params:
+        root: "${coco_root}/train2017"
+        max_images: 20000
+    validation:
+      params:
+        root: "${coco_root}/val2017"
+        max_images: 1000
+
+trainer:
+  max_epochs: 5
+  # The discriminator is unused before disc_start, which plain DDP rejects
+  strategy: ddp_find_unused_parameters_true
+
+logger:
+  params: {tags: [coco17, kl-vae, kaggle]}
