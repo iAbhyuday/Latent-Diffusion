@@ -3,5 +3,12 @@ wandb/
 /data/
 *.py[cod]
 *.pth
+*.ckpt
 *.jpg
 /nbs/
+
+# Training outputs (checkpoint_dir / tensorboard_log_dir defaults)
+/models/
+/models-*/
+/logs/
+/lightning_logs/

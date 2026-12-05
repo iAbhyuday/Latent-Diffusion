@@ -48,16 +48,32 @@ def parse_args():
 # EMACallback definition locally for now, could be moved to modules/callbacks.py
 from pytorch_lightning import Callback
 class EMACallback(Callback):
+    """EMA of encoder/decoder weights, swapped in for validation.
+
+    The EMA weights are saved in every checkpoint under
+    ``checkpoint["callbacks"]["EMACallback"]["ema_state"]`` (parameter name ->
+    tensor) and restored on resume, so a preempted run keeps its average.
+    """
     def __init__(self, decay=0.9999, update_every=1):
         super().__init__()
         self.decay = decay
         self.update_every = update_every
         self.ema_state = {}
 
+    def state_dict(self):
+        return {
+            "decay": self.decay,
+            "ema_state": {k: v.detach().cpu() for k, v in self.ema_state.items()},
+        }
+
+    def load_state_dict(self, state_dict):
+        # Tensors are moved to the parameter's device on first use
+        self.ema_state = dict(state_dict.get("ema_state", {}))
+
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
         if (trainer.global_step + 1) % self.update_every != 0:
             return
-        
+
         with torch.no_grad():
             for name, param in pl_module.named_parameters():
                 if "encoder" in name or "decoder" in name:
@@ -66,7 +82,10 @@ class EMACallback(Callback):
                     if name not in self.ema_state:
                         self.ema_state[name] = param.detach().clone()
                     else:
-                        self.ema_state[name].mul_(self.decay).add_(param.detach(), alpha=1 - self.decay)
+                        ema = self.ema_state[name]
+                        if ema.device != param.device:
+                            ema = self.ema_state[name] = ema.to(param.device)
+                        ema.mul_(self.decay).add_(param.detach(), alpha=1 - self.decay)
 
     def on_validation_start(self, trainer, pl_module):
         self.backup = {}
@@ -160,7 +179,8 @@ def main():
             ImageReconstructionCallback(num_images=16),
             ModelCheckpoint(
                 dirpath=trainer_cfg.get("checkpoint_dir", "./models"),
-                monitor="val_loss" if "cifar" in trainer_cfg["name"].lower() else "fid", # CIDAR has no FID metric in loop usually
+                # FID is disabled in the VAE, so rank checkpoints by val_loss
+                monitor="val_loss",
                 mode="min",
                 save_top_k=1,
                 filename="best-{epoch:02d}-kl",

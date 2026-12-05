@@ -2,7 +2,8 @@ trainer:
   name: "CIFAR10"
   train_batch_size: 128
   val_batch_size: 64
-  tensorboard_log_dir: "/content/logs"
+  max_epochs: 100
+  tensorboard_log_dir: "./logs"
   lr: 2e-4
   device: "auto"
   load_ckpt: False

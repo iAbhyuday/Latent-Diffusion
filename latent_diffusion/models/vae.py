@@ -7,17 +7,22 @@ from latent_diffusion.modules import Encoder
 from latent_diffusion.modules import Decoder
 from latent_diffusion.modules import KLBottleNeck
 from latent_diffusion.modules import NLayerDiscriminator
-from torchmetrics.image.fid import FrechetInceptionDistance
 from latent_diffusion.losses.loss import gan_loss_hinge_dis
 
 
 class FIDMetric:
     """
     Wrapper for FID (Fréchet Inception Distance) metric computation.
-    
+
     Handles proper preprocessing of images for FID calculation.
+
+    Currently unused: measuring is disabled (see `measure`), so the VAE does
+    not build or log it. Re-enable `measure`/`compute` before wiring it back
+    in and monitoring "fid" for checkpoints.
     """
     def __init__(self, dim: int = 2048):
+        # Imported lazily: needs torch-fidelity and downloads Inception weights
+        from torchmetrics.image.fid import FrechetInceptionDistance
         self.fid = FrechetInceptionDistance(feature=dim).to(
             torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
@@ -110,19 +115,6 @@ class VAE(pl.LightningModule):
         self.perceptual_loss_fn = lpips.LPIPS(net='vgg')
         for param in self.perceptual_loss_fn.parameters():
             param.requires_grad = False  # Freeze LPIPS weights
-        
-        # FID metric (initialized lazily to use correct device)
-        self._fid_metric = None
-
-    @property
-    def fid_metric(self):
-        """Lazy initialization of FID metric to ensure correct device."""
-        if self._fid_metric is None:
-            self._fid_metric = FIDMetric()
-            # Move to same device as model
-            if hasattr(self, 'device'):
-                self._fid_metric.fid = self._fid_metric.fid.to(self.device)
-        return self._fid_metric
 
     def encode(self, x):
         z = self.encoder(x)
@@ -141,10 +133,40 @@ class VAE(pl.LightningModule):
         kl_loss = (torch.sum(kl) / kl.shape[0])
         return x_, z, kl_loss, mean, std
 
+    def _generator_steps(self, batch_idx: int) -> int:
+        """Generator optimizer steps taken so far (resume-safe).
+
+        `trainer.global_step` is not used because in manual optimization it
+        counts steps of *every* optimizer, so it speeds up once the
+        discriminator starts stepping.
+        """
+        batches_seen = self.current_epoch * self.trainer.num_training_batches + batch_idx
+        return batches_seen // self.grad_acc_steps
+
+    def on_before_optimizer_step(self, optimizer):
+        """Clip gradients of the optimizer about to step.
+
+        Lightning calls this hook after AMP gradients are unscaled, so the
+        threshold applies to true gradient norms. Clipping inside
+        `training_step` would see loss-scaled gradients under 16-bit AMP.
+        """
+        params = [
+            p for group in optimizer.param_groups for p in group["params"]
+            if p.grad is not None
+        ]
+        if params and self.gradient_clip_val:
+            torch.nn.utils.clip_grad_norm_(params, max_norm=self.gradient_clip_val)
+
     def training_step(self, batch, batch_idx):
         input_image, _ = batch
         g_opt, d_opt = self.optimizers()
         g_sched, d_sched = self.lr_schedulers()
+        use_disc = self._generator_steps(batch_idx) > self.disc_start
+
+        # Generator update. Toggling freezes every parameter outside g_opt
+        # (the discriminator), so the adversarial term does not leave
+        # gradients on the discriminator that d_opt would later apply.
+        self.toggle_optimizer(g_opt)
         x_, _, kl_loss, mean, std = self(input_image)
         recon_loss = torch.abs(input_image.contiguous() - x_.contiguous()).mean(dim=[1,2,3])
         ploss = self.p_weight * self.perceptual_loss_fn(input_image.contiguous(), x_.contiguous()).squeeze()
@@ -156,7 +178,7 @@ class VAE(pl.LightningModule):
         total_loss = w_nll + self.beta * kl_loss
         
         # Discriminator adversarial loss (only after warm-up)
-        if self.trainer.global_step > self.disc_start:
+        if use_disc:
             dis_fake = self.discriminator(x_.contiguous())
             g_loss = -torch.mean(dis_fake)
             
@@ -171,21 +193,19 @@ class VAE(pl.LightningModule):
             self.log("g_loss", g_loss.detach(), on_step=True, on_epoch=True, prog_bar=True)     
         self.manual_backward(total_loss)
         if (batch_idx + 1) % self.grad_acc_steps == 0:
-            # Gradient clipping for training stability
-            torch.nn.utils.clip_grad_norm_(self.encoder.parameters(), max_norm=self.gradient_clip_val)
-            torch.nn.utils.clip_grad_norm_(self.decoder.parameters(), max_norm=self.gradient_clip_val)
+            # Gradient clipping happens in on_before_optimizer_step
             g_opt.step()
             g_sched.step()  # Step LR scheduler (required for manual optimization)
             g_opt.zero_grad()
+        self.untoggle_optimizer(g_opt)
 
         # Discriminator Update
-        if self.trainer.global_step > self.disc_start:
+        if use_disc:
             dis_real = self.discriminator(input_image.contiguous().detach())
             dis_fake = self.discriminator(x_.contiguous().detach())
             d_loss = gan_loss_hinge_dis(dis_fake, dis_real)
             self.manual_backward(d_loss)
             if (batch_idx + 1) % self.grad_acc_steps == 0:
-                torch.nn.utils.clip_grad_norm_(self.discriminator.parameters(), max_norm=self.gradient_clip_val)
                 d_opt.step()
                 d_sched.step()  # Step discriminator LR scheduler
                 d_opt.zero_grad()
@@ -212,14 +232,10 @@ class VAE(pl.LightningModule):
         nll_loss = nll_loss / torch.exp(self.logvar) + self.logvar
         nll_loss = torch.sum(nll_loss) / nll_loss.shape[0]
         total_loss = nll_loss + self.beta * kl_loss
-        self.fid_metric.measure(input_image, x_)
         self.log("val_recon_loss", nll_loss, on_epoch=True, prog_bar=True, logger=True)
         self.log("val_loss", total_loss, on_step=False, on_epoch=True, prog_bar=True, logger=True)
         return total_loss
-    
-    def on_validation_epoch_end(self):
-        fid_score = self.fid_metric.compute()
-        self.log("fid", fid_score, on_epoch=True, prog_bar=True, logger=True)
+
     def get_last_layer(self):
         return self.decoder.conv_out.weight
     def calculate_adaptive_weight(self, nll_loss, g_loss, last_layer=None):
