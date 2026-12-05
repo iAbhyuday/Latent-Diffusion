@@ -161,3 +161,36 @@ def test_run_config_logged_and_resume_continues_logger_run(tmp_path, monkeypatch
     epoch_col = header.split(",").index("epoch")
     epochs = {r.split(",")[epoch_col] for r in rows if r.split(",")[epoch_col]}
     assert "2" in epochs                                                  # resumed epoch logged there
+
+
+def test_save_config_reads_log_dir_on_every_rank(tmp_path):
+    """trainer.log_dir broadcasts across processes: every rank must read it, or
+    multi-GPU runs deadlock (rank 0 in the broadcast, others in their first
+    gradient all-reduce). Only rank 0 writes config.yaml."""
+    from latent_diffusion.callbacks import SaveConfig
+
+    class FakeTrainer:
+        def __init__(self, rank):
+            self.is_global_zero = rank == 0
+            self.default_root_dir = str(tmp_path / f"rank{rank}")
+            self.logger = None
+            self.log_dir_reads = 0
+
+        @property
+        def log_dir(self):
+            self.log_dir_reads += 1          # stands in for strategy.broadcast(...)
+            return self.default_root_dir
+
+    from pytorch_lightning.utilities import rank_zero_only
+
+    saved_rank = rank_zero_only.rank
+    try:
+        for rank in (0, 1):
+            rank_zero_only.rank = rank       # as Lightning sets it in each DDP process
+            trainer = FakeTrainer(rank)
+            SaveConfig({"name": "run"}).on_fit_start(trainer, None)
+            assert trainer.log_dir_reads == 1, f"rank {rank} skipped the broadcast"
+    finally:
+        rank_zero_only.rank = saved_rank
+    assert (tmp_path / "rank0" / "config.yaml").exists()
+    assert not (tmp_path / "rank1").exists()
