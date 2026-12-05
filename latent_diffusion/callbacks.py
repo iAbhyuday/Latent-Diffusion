@@ -205,9 +205,13 @@ class SaveConfig(pl.Callback):
             except Exception:  # logger without a meaningful version
                 pass
 
-    @rank_zero_only
     def on_fit_start(self, trainer, pl_module):
+        # trainer.log_dir broadcasts across processes, so every rank must read
+        # it: reading it on rank 0 only deadlocks multi-GPU runs (rank 0 waits
+        # in the broadcast, the others in their first gradient all-reduce).
         out_dir = trainer.log_dir or trainer.default_root_dir
+        if not trainer.is_global_zero:
+            return
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "config.yaml"), "w", encoding="utf-8") as f:
             f.write(dump_config(self.config))
