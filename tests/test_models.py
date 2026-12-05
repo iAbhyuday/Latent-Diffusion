@@ -197,3 +197,35 @@ def test_ddp_manages_autoencoder_but_not_discriminator(tmp_path):
         model._sync_discriminator_grads()          # world size 1: no-op, must not fail
     finally:
         dist.destroy_process_group()
+
+
+def test_generator_and_discriminator_see_the_same_discriminator():
+    """BatchNorm scores a sample relative to its batch, so the generator must be
+    scored on the same real+fake batch layout the discriminator trains on."""
+    pytest.importorskip("lpips")
+    model = instantiate_from_config(tiny_vae_cfg()["model"])
+    model.discriminator.train()
+    real = torch.rand(4, 3, 32, 32) * 2 - 1
+    fake = (torch.rand(4, 3, 32, 32) * 0.2).requires_grad_()      # clearly different statistics
+
+    # Why it matters: the same fakes score differently alone vs batched with reals
+    alone = model.discriminator(fake)
+    _, joint = model.discriminate(real, fake)
+    assert not torch.allclose(alone, joint, atol=1e-3)
+
+    # Generator view (reals detached) == discriminator view (fakes detached)
+    _, g_view = model.discriminate(real.detach(), fake)
+    _, d_view = model.discriminate(real, fake.detach())
+    assert torch.allclose(g_view, d_view)
+    (-g_view.mean()).backward()                                    # adversarial gradient reaches the fakes
+    assert fake.grad is not None and fake.grad.abs().sum() > 0
+
+
+def test_logged_generator_loss_matches_discriminator_logits():
+    """The symptom seen on Kaggle: g_loss = -mean(D(fake)) must equal
+    -logits_fake within a step (the discriminator does not change between the
+    two passes). Before the fix they had opposite signs."""
+    pytest.importorskip("lpips")
+    _, trainer = _fit(tiny_vae_cfg(disc_start=0), epochs=1)
+    m = trainer.callback_metrics
+    assert torch.allclose(m["g_loss_step"], -m["logits_fake"], atol=1e-5)

@@ -199,6 +199,18 @@ class VAE(pl.LightningModule):
         lp = self.perceptual_loss_fn(x.contiguous(), x_.contiguous()).reshape(x.shape[0])
         return l1, lp
 
+    def discriminate(self, real, fake):
+        """Discriminator logits for real and fake images, from ONE forward pass.
+
+        Both the generator's adversarial loss and the discriminator update go
+        through here. Batch-statistics layers (the default BatchNorm) normalize
+        a sample by the rest of its batch, so a fakes-only batch would be scored
+        differently from the real+fake batch the discriminator learns on: the
+        generator would be optimizing against a different discriminator.
+        """
+        logits = self.discriminator(torch.cat([real.contiguous(), fake.contiguous()]))
+        return logits[: real.shape[0]], logits[real.shape[0]:]
+
     def _nll(self, rec):
         return rec / torch.exp(self.logvar) + self.logvar
 
@@ -301,9 +313,11 @@ class VAE(pl.LightningModule):
         kl_term = self.beta * kl_loss / num_pixels
         total_loss = w_nll + kl_term
 
-        # Discriminator adversarial loss (only after warm-up)
+        # Discriminator adversarial loss (only after warm-up). Reals go through
+        # with the fakes (detached: no gradient needed) so the generator is scored
+        # by the same discriminator view the discriminator is trained on.
         if use_disc:
-            dis_fake = self.discriminator(x_.contiguous())
+            _, dis_fake = self.discriminate(input_image.detach(), x_)
             g_loss = -torch.mean(dis_fake)
             if self.use_adaptive_weight:
                 d_weight = self.calculate_adaptive_weight(w_nll, g_loss, self.get_last_layer())
@@ -323,11 +337,9 @@ class VAE(pl.LightningModule):
             g_opt.zero_grad()
         self.untoggle_optimizer(g_opt)
 
-        # Discriminator update: real and fake in one batch, so BatchNorm
-        # layers normalize both with the same statistics.
+        # Discriminator update, on the same real+fake batch layout
         if use_disc:
-            real, fake = input_image.contiguous().detach(), x_.contiguous().detach()
-            dis_real, dis_fake = self.discriminator(torch.cat([real, fake])).chunk(2)
+            dis_real, dis_fake = self.discriminate(input_image.detach(), x_.detach())
             d_loss = gan_loss_hinge_dis(dis_fake, dis_real)
             self.manual_backward(d_loss / group)
             if step_now:
