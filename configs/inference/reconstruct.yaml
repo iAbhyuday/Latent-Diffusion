@@ -1,0 +1,24 @@
+# Images -> reconstructions (PNG, input|reconstruction) + metrics.json.
+#   python main.py infer -c configs/inference/reconstruct.yaml \
+#       --set inference.checkpoint=runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+data_root: ${env:DATA_ROOT,./data}
+
+inference:
+  task: reconstruct
+  checkpoint: ./runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+  # model_config: configs/coco17-kl.yaml   # only for checkpoints without a stored config
+  output_dir: ./outputs/reconstruct
+  device: auto               # cuda > mps > cpu
+  precision: 32              # or bf16 / 16 (autocast)
+  batch_size: 16
+  num_workers: 4
+  side_by_side: true         # false: save only the reconstruction
+  encode_kwargs: {}          # KL-VAE: {sample: true} decodes a posterior sample instead of the mean
+  # value_range: [-1, 1]     # default: the checkpoint's training config
+
+input:
+  target: latent_diffusion.data.ImageFolder
+  params:
+    root: ${data_root}/coco17/val2017
+    max_images: 64
+    # transform: omitted -> the checkpoint's validation transform is used

@@ -1,12 +1,8 @@
 import torch
 from torch import nn
-import lpips
-import torch.nn.functional as F
 import pytorch_lightning as pl
-from latent_diffusion.modules import Encoder
-from latent_diffusion.modules import Decoder
+from latent_diffusion.config import call_with_supported_kwargs, instantiate_from_config
 from latent_diffusion.modules import KLBottleNeck
-from latent_diffusion.modules import NLayerDiscriminator
 from latent_diffusion.losses.loss import gan_loss_hinge_dis
 
 
@@ -55,66 +51,98 @@ class FIDMetric:
 class VAE(pl.LightningModule):
     """
     Variational Autoencoder with KL regularization and GAN-based discriminator.
-    
+
     This model uses a KL bottleneck for continuous latent space regularization
     and includes a PatchGAN discriminator for adversarial training.
-    
+
+    Every component is given as a ``{target, params}`` config, so architecture,
+    losses and optimizers are chosen from YAML.
+
     Args:
-        config: Configuration dictionary containing encoder, decoder, quantizer,
-                discriminator, and training parameters.
+        encoder, decoder: configs for the encoder/decoder modules. The model
+            reads ``encoder.out_channels`` and ``decoder.in_channels`` from the
+            built modules to size the 1x1 convs around the bottleneck.
+        discriminator: config for the patch discriminator.
+        perceptual_loss: config for a frozen perceptual metric called as
+            ``fn(input, reconstruction)`` returning per-sample values
+            (e.g. ``lpips.LPIPS``).
+        bottleneck_channels: channels entering the KL bottleneck (the
+            pre-bottleneck conv outputs twice this).
+        embed_dim: latent channels.
+        optimizer, disc_optimizer: optimizer configs for the autoencoder and
+            discriminator; the model passes the parameters.
+        scheduler: optional LR schedule config applied to both optimizers
+            (``disc_scheduler`` overrides it for the discriminator). Receives
+            ``optimizer`` and, if it accepts it, ``total_steps``.
+        kl_weight: weight of the KL term.
+        perceptual_weight: weight of the perceptual term.
+        disc_start: generator steps before the adversarial loss is enabled.
+        disc_weight: scale on the adaptive adversarial weight.
+        adversarial_weight: fixed adversarial weight when not adaptive.
+        use_adaptive_weight: balance adversarial vs reconstruction gradients.
+        d_weight_max: clamp for the adaptive weight.
+        grad_acc_steps: micro-batches per optimizer step.
+        gradient_clip_val: max gradient norm per optimizer (0 disables).
+            The VAE uses manual optimization, so set clipping here, not on
+            the Trainer.
+        logvar_init: initial value of the learnable output log-variance.
     """
-    def __init__(self, config: dict):
+    def __init__(
+        self,
+        encoder: dict,
+        decoder: dict,
+        discriminator: dict,
+        perceptual_loss: dict,
+        bottleneck_channels: int,
+        embed_dim: int,
+        optimizer: dict,
+        disc_optimizer: dict,
+        scheduler: dict = None,
+        disc_scheduler: dict = None,
+        kl_weight: float = 1e-6,
+        perceptual_weight: float = 1.0,
+        disc_start: int = 10000,
+        disc_weight: float = 0.5,
+        adversarial_weight: float = 0.1,
+        use_adaptive_weight: bool = False,
+        d_weight_max: float = 50.0,
+        grad_acc_steps: int = 1,
+        gradient_clip_val: float = 1.0,
+        logvar_init: float = 0.0,
+    ):
         super().__init__()
         self.save_hyperparameters()
-        self.config = config
         self.automatic_optimization = False
-        
-        # Training configuration with sensible defaults
-        self.disc_start = config["trainer"].get("disc_start", 10000)  # Warm-up before discriminator
-        self.grad_acc_steps = config["trainer"].get("grad_acc_steps", 2)
-        self.disc_weight = config["trainer"].get("disc_weight", 0.5)
-        self.adversarial_weight = config["trainer"].get("adversarial_weight", 0.1)
-        self.use_adaptive_weight = config["trainer"].get("use_adaptive_weight", False)
-        self.gradient_clip_val = config["trainer"].get("gradient_clip_val", 1.0)
-        self.weight_decay = config["trainer"].get("weight_decay", 1e-2)
-        self.d_weight_max = config["trainer"].get("d_weight_max", 50.0)
-        
-        # Encoder
-        self.encoder = Encoder(**config["encoder"])
-        self.pre_quant = nn.Conv2d(
-                config["encoder"]["out_channels"],
-                2 * config["quantizer"]["params"]["in_channels"],
-                kernel_size=(1, 1)
-          )
-        
-        # KL Bottleneck
-        self.kl = KLBottleNeck(
-                2 * config["quantizer"]["params"]["in_channels"],
-                out_channels=config["quantizer"]["params"]["embed_dim"]
-        )
-        
-        # Decoder
-        self.post_quant = nn.Conv2d(
-                config["quantizer"]["params"]["embed_dim"],
-                config["decoder"]["in_channels"],
-                kernel_size=(1, 1)
-        )
-        self.decoder = Decoder(**config["decoder"])
 
-        # Loss weights
-        self.beta = float(config["quantizer"]["params"]["beta"])
-        self.p_weight = self.config["perceptual_loss"]["scale"]
-        
-        # Discriminator
-        self.discriminator = NLayerDiscriminator(**config["disc_config"])
-        
+        self.optimizer_config = optimizer
+        self.disc_optimizer_config = disc_optimizer
+        self.scheduler_config = scheduler
+        self.disc_scheduler_config = disc_scheduler or scheduler
+
+        self.disc_start = disc_start
+        self.grad_acc_steps = grad_acc_steps
+        self.disc_weight = disc_weight
+        self.adversarial_weight = adversarial_weight
+        self.use_adaptive_weight = use_adaptive_weight
+        self.gradient_clip_val = gradient_clip_val
+        self.d_weight_max = d_weight_max
+        self.beta = float(kl_weight)
+        self.p_weight = float(perceptual_weight)
+
+        self.encoder = instantiate_from_config(encoder)
+        self.pre_quant = nn.Conv2d(self.encoder.out_channels, 2 * bottleneck_channels, kernel_size=1)
+        self.kl = KLBottleNeck(2 * bottleneck_channels, out_channels=embed_dim)
+        self.decoder = instantiate_from_config(decoder)
+        self.post_quant = nn.Conv2d(embed_dim, self.decoder.in_channels, kernel_size=1)
+
+        self.discriminator = instantiate_from_config(discriminator)
+
         # Learnable log-variance for uncertainty weighting
-        self.logvar = nn.Parameter(torch.ones(size=()) * 0.)
+        self.logvar = nn.Parameter(torch.ones(size=()) * logvar_init)
 
-        # Perceptual loss (will be moved to correct device in on_fit_start)
-        self.perceptual_loss_fn = lpips.LPIPS(net='vgg')
+        self.perceptual_loss_fn = instantiate_from_config(perceptual_loss)
         for param in self.perceptual_loss_fn.parameters():
-            param.requires_grad = False  # Freeze LPIPS weights
+            param.requires_grad = False  # Frozen metric
 
     def encode(self, x):
         z = self.encoder(x)
@@ -160,7 +188,7 @@ class VAE(pl.LightningModule):
     def training_step(self, batch, batch_idx):
         input_image, _ = batch
         g_opt, d_opt = self.optimizers()
-        g_sched, d_sched = self.lr_schedulers()
+        g_sched, d_sched = self.lr_schedulers() or (None, None)
         use_disc = self._generator_steps(batch_idx) > self.disc_start
 
         # Generator update. Toggling freezes every parameter outside g_opt
@@ -195,7 +223,8 @@ class VAE(pl.LightningModule):
         if (batch_idx + 1) % self.grad_acc_steps == 0:
             # Gradient clipping happens in on_before_optimizer_step
             g_opt.step()
-            g_sched.step()  # Step LR scheduler (required for manual optimization)
+            if g_sched is not None:
+                g_sched.step()  # manual optimization steps schedules itself
             g_opt.zero_grad()
         self.untoggle_optimizer(g_opt)
 
@@ -207,7 +236,8 @@ class VAE(pl.LightningModule):
             self.manual_backward(d_loss)
             if (batch_idx + 1) % self.grad_acc_steps == 0:
                 d_opt.step()
-                d_sched.step()  # Step discriminator LR scheduler
+                if d_sched is not None:
+                    d_sched.step()
                 d_opt.zero_grad()
                 self.log("d_loss", d_loss.detach(), prog_bar=True, on_epoch=True, on_step=True)
 
@@ -252,41 +282,50 @@ class VAE(pl.LightningModule):
         d_weight = torch.clamp(d_weight, 0.0, self.d_weight_max).detach()
         d_weight = d_weight * self.disc_weight
         return d_weight
+    # ---- inference API (shared with VQVAE) --------------------------------
+    @torch.no_grad()
+    def encode_latents(self, x, sample: bool = False):
+        """Images -> latents. ``sample=False`` returns the posterior mean."""
+        mean, logvar = self.kl.moments(self.pre_quant(self.encoder(x)))
+        if sample:
+            return mean + torch.exp(0.5 * logvar) * torch.randn_like(mean)
+        return mean
+
+    @torch.no_grad()
+    def decode_latents(self, z):
+        """Latents -> images."""
+        return self.decode(z)
+
     def configure_optimizers(self):
-        """Configure optimizers and learning rate schedulers for generator and discriminator."""
-        g_optimizer = torch.optim.Adam(
-            list(self.encoder.parameters())+
-            list(self.pre_quant.parameters())+
-            list(self.kl.parameters())+
-            list(self.post_quant.parameters())+
-            list(self.decoder.parameters())+
-            [self.logvar],  # Include learnable log-variance for uncertainty weighting
-            lr=float(self.config["trainer"].get("lr", 6e-6)),
-            weight_decay=self.weight_decay)
-        d_optimizer = torch.optim.Adam(
-            self.discriminator.parameters(), 
-            lr=float(self.config["trainer"].get("disc_lr", 2e-6)), 
-            weight_decay=self.weight_decay
+        """Build both optimizers (and schedules) from their configs."""
+        g_params = (
+            list(self.encoder.parameters())
+            + list(self.pre_quant.parameters())
+            + list(self.kl.parameters())
+            + list(self.post_quant.parameters())
+            + list(self.decoder.parameters())
+            + [self.logvar]  # learnable log-variance for uncertainty weighting
         )
-        steps_per_epoch = len(self.trainer.datamodule.train_dataloader())
-        max_steps = (self.trainer.max_epochs * steps_per_epoch) // self.grad_acc_steps
-        
-        d_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            d_optimizer,
-            T_max=max_steps,
-            eta_min=float(self.config["trainer"].get("min_lr", 4.5e-6)),
+        g_optimizer = instantiate_from_config(self.optimizer_config, params=g_params)
+        d_optimizer = instantiate_from_config(
+            self.disc_optimizer_config, params=self.discriminator.parameters()
         )
-        
-        g_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-            g_optimizer,
-            T_max=max_steps,
-            eta_min=float(self.config["trainer"].get("min_lr", 1e-6)),
+        if self.scheduler_config is None:
+            return [g_optimizer, d_optimizer]
+
+        # Manual optimization: Lightning counts batches, the optimizers step
+        # once every grad_acc_steps batches.
+        total_steps = max(self.trainer.estimated_stepping_batches // self.grad_acc_steps, 1)
+        g_sched = call_with_supported_kwargs(
+            self.scheduler_config, optimizer=g_optimizer, total_steps=total_steps
         )
-        
+        d_sched = call_with_supported_kwargs(
+            self.disc_scheduler_config, optimizer=d_optimizer, total_steps=total_steps
+        )
         return (
-            [g_optimizer, d_optimizer], 
+            [g_optimizer, d_optimizer],
             [
-                {"scheduler": g_sched, "interval": "step"}, 
-                {"scheduler": d_sched, "interval": "step"}
-            ]
+                {"scheduler": g_sched, "interval": "step"},
+                {"scheduler": d_sched, "interval": "step"},
+            ],
         )

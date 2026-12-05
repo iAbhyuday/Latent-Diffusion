@@ -1,54 +1,104 @@
-trainer:
-  name: "Coco17-16x16x8-lr-sched"
-  train_batch_size: 32
-  val_batch_size: 32
-  max_epochs: 25
-  tensorboard_log_dir: "./logs"
-  checkpoint_dir: "./models/"
-  lr: 0.0001
-  min_lr: 1e-7
-  device: "cuda"
-  warmup: True
-  warmup_steps: 0.1
-  load_ckpt: False
-  # Optimizer config
-  weight_decay: 0.01
-  gradient_clip_val: 1.0
+# VQ-VAE (EMA codebook) on COCO-17 at 128px -> 16x16x8 codes.
+#   python main.py fit -c configs/coco17-vq.yaml
+name: Coco17-16x16x8-lr-sched
+data_root: ${env:DATA_ROOT,./data}
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+resolution: 128
+value_range: [0.0, 1.0]    # VQ-VAE works on [0, 1] images (no Normalize)
+
+model:
+  target: latent_diffusion.models.VQVAE
+  params:
+    encoder:
+      target: latent_diffusion.modules.Encoder
+      params:
+        resolution: ${resolution}
+        in_channels: 3
+        out_channels: 8
+        num_resblocks: 3
+        ch_factor: 64
+        ch_mult: [1, 2, 2, 4]
+        attn_resolutions: []
+    decoder:
+      target: latent_diffusion.modules.Decoder
+      params:
+        resolution: ${resolution}
+        in_channels: 8
+        out_channels: 3
+        num_resblocks: 3
+        attn_resolutions: []
+        ch: 64
+        ch_mult: [1, 2, 2, 4]
+    quantizer:
+      target: latent_diffusion.modules.quantizer.EMAQuantizer
+      params: {codebook_size: 4096, embed_dim: 8, commit_cost: 0.25}
+    perceptual_loss:
+      target: latent_diffusion.modules.PerceptualLoss
+      params: {layers: [1, 6, 11, 20, 29], normalized: true, scale: 0.01}
+    optimizer:
+      target: torch.optim.AdamW
+      params: {lr: 1e-4, weight_decay: 0.01}
+    scheduler:
+      target: latent_diffusion.lr_schedulers.warmup_cosine
+      params: {warmup: 0.1, min_lr: 1e-7}   # warmup: fraction of total steps
 
 data:
-  train_root: "./data/coco17/train2017"
-  train_ann: "./data/coco17/annotations/captions_train2017.json"
-  val_root: "./data/coco17/val2017"
-  val_ann: "./data/coco17/annotations/captions_val2017.json"
-  
-encoder:
-  resolution: 128
-  in_channels: 3
-  out_channels: 8
-  num_resblocks: 3
-  ch_factor: 64
-  ch_mult: [1, 2, 2, 4]
-  attn_resolutions: []
-
-quantizer:
-  type: "ema"
+  target: latent_diffusion.data.DataModule
   params:
-    codebook_size: 4096
-    embed_dim: 8
-    commit_cost: 0.25
+    batch_size: 32
+    val_batch_size: 32
+    num_workers: 4
+    train:
+      target: latent_diffusion.data.ImageFolder
+      params:
+        root: ${data_root}/coco17/train2017
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: ["${resolution}", "${resolution}"]}
+          - target: torchvision.transforms.RandomHorizontalFlip
+            params: {p: 0.5}
+          - target: torchvision.transforms.ToTensor
+    validation:
+      target: latent_diffusion.data.ImageFolder
+      params:
+        root: ${data_root}/coco17/val2017
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: ["${resolution}", "${resolution}"]}
+          - target: torchvision.transforms.ToTensor
 
-decoder:
-  resolution: 128
-  in_channels: 8
-  out_channels: 3
-  num_resblocks: 3
-  attn_resolutions: []
-  ch: 64
-  ch_mult: [1, 2, 2, 4]
+trainer:
+  accelerator: auto
+  devices: 1
+  max_epochs: 25
+  precision: 16-mixed
+  gradient_clip_val: 1.0
+  log_every_n_steps: 10
+  default_root_dir: ${output_dir}
 
+callbacks:
+  reconstructions:
+    target: latent_diffusion.callbacks.ImageReconstruction
+    params: {num_images: 8, value_range: "${value_range}"}
+  checkpoint:                 # best model by validation loss
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      monitor: val_loss
+      mode: min
+      save_top_k: 1
+      filename: "best-{epoch:02d}"
+  last_checkpoint:            # rolling last.ckpt for --resume
+    # Separate unmonitored callback on purpose: with save_last=True on the
+    # monitored one, Lightning only refreshes last.ckpt when val_loss improves.
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      filename: last
+      every_n_train_steps: null   # e.g. 2000: also save mid-epoch (preemptible instances)
 
-perceptual_loss:
-  layers: [1, 6, 11, 20, 29]
-  normalized: True
-  scale: 0.01
-
+logger:
+  target: pytorch_lightning.loggers.TensorBoardLogger
+  params:
+    save_dir: ${output_dir}
+    name: tensorboard

@@ -1,1 +1,163 @@
 # Latent-Diffusion
+
+First-stage autoencoders for latent diffusion: a KL-VAE with a PatchGAN
+discriminator and a VQ-VAE, trained with PyTorch Lightning.
+
+Training and inference are **driven entirely by YAML configs**. Code changes
+are only needed to add a new kind of component (a new model, dataset, loss,
+callback or inference task); everything else, including which classes are used,
+is chosen in config.
+
+## Setup
+
+```bash
+pip install -r requirements.txt
+```
+
+## Commands
+
+There is one entrypoint, `main.py`:
+
+```bash
+# train
+python main.py fit -c configs/coco17-kl.yaml
+
+# override any value without editing files (values are parsed as YAML)
+python main.py fit -c configs/coco17-kl.yaml --set trainer.precision=bf16-mixed data.params.batch_size=64
+
+# resume a run (full trainer state: optimizer, schedule, EMA, epoch)
+python main.py fit -c configs/coco17-kl.yaml --resume runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+
+# validate a checkpoint
+python main.py validate -c configs/coco17-kl.yaml --ckpt runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+
+# inference: reconstruct / encode to latents / decode latents
+python main.py infer -c configs/inference/reconstruct.yaml --set inference.checkpoint=runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+
+# show the fully resolved config (after base files, --set and ${...})
+python main.py print-config -c configs/cifar10-kl-6gb.yaml
+```
+
+Quick pipeline check (CPU, seconds, random images, no dataset needed):
+
+```bash
+python main.py fit -c configs/debug/tiny-vq.yaml
+```
+
+## Configs
+
+| Config | Model | Data |
+|---|---|---|
+| `configs/coco17-kl.yaml` | KL-VAE + GAN, 128px → 16×16×8 | COCO-17 |
+| `configs/cifar10-kl.yaml` | KL-VAE + GAN, 32px → 8×8×32 | CIFAR-10 |
+| `configs/cifar10-kl-6gb.yaml` | `cifar10-kl` sized for a 6 GB GPU | CIFAR-10 |
+| `configs/coco17-vq.yaml` | VQ-VAE (EMA codebook), 128px → 16×16×8 | COCO-17 |
+| `configs/coco17-vq-8x8.yaml` | earlier VQ-VAE variant | COCO-17 |
+| `configs/cifar10-vq.yaml` | VQ-VAE (EMA codebook), 32px | CIFAR-10 |
+| `configs/debug/*.yaml` | tiny versions for smoke tests | random images |
+| `configs/inference/*.yaml` | reconstruct / encode / decode | image folder or latent shards |
+
+### Anatomy of a training config
+
+```yaml
+name: Coco17-16x16x8-kl
+data_root: ${env:DATA_ROOT,./data}          # env var with a default
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+resolution: 128                             # referenced below as ${resolution}
+value_range: [-1.0, 1.0]                    # range images are normalized to
+
+model:                                      # any LightningModule
+  target: latent_diffusion.models.VAE
+  params:
+    encoder: {target: latent_diffusion.modules.Encoder, params: {...}}
+    optimizer: {target: torch.optim.Adam, params: {lr: 4.5e-6}}
+    scheduler: {target: latent_diffusion.lr_schedulers.warmup_cosine, params: {warmup: 0}}
+    ...
+data:                                       # any LightningDataModule
+  target: latent_diffusion.data.DataModule
+  params:
+    batch_size: 32
+    train:
+      target: latent_diffusion.data.ImageFolder
+      params:
+        root: ${data_root}/coco17/train2017
+        transform:                          # list of transforms, composed in order
+          - {target: torchvision.transforms.Resize, params: {size: ["${resolution}", "${resolution}"]}}
+          - {target: torchvision.transforms.ToTensor}
+trainer: {max_epochs: 70, precision: 16-mixed, devices: 1}   # pytorch_lightning.Trainer kwargs
+callbacks:                                  # name -> component; --set callbacks.ema=null drops one
+  ema: {target: latent_diffusion.callbacks.EMA, params: {decay: 0.9999}}
+logger: {target: pytorch_lightning.loggers.WandbLogger, params: {project: ...}}   # or false
+```
+
+Other optional top-level keys: `seed`, `float32_matmul_precision`, `resume`
+(same as `--resume`), `init_from` (load weights only and start a fresh run).
+
+### Config rules
+
+- **`target` / `params`**: `target` is the import path of any class or
+  function, built as `target(**params)`. It can be in this repo, torch,
+  torchvision or any installed package.
+- **`base: other.yaml`**: inherit from another config (paths are relative to
+  the file). Mappings merge key by key; lists and scalars are replaced. If a
+  component's `target` changes, that component is replaced as a whole.
+- **`--set a.b.c=value`**: override a value (`a.0.b` indexes lists, `null`
+  removes a component).
+- **`${a.b}`**: reference another value. If the whole string is the
+  reference, the referenced type is kept.
+- **`${env:NAME,default}`**: read an environment variable.
+- **Floats**: `1e-4` is read as a float, not a string.
+
+### Cloud GPUs (RunPod / Vast.ai)
+
+Keep data and outputs on the persistent volume without editing configs:
+
+```bash
+export DATA_ROOT=/workspace/data OUTPUT_ROOT=/workspace/runs
+python main.py fit -c configs/debug/tiny-vq.yaml          # 10-second sanity check
+python main.py fit -c configs/coco17-kl.yaml --set trainer.precision=bf16-mixed
+```
+
+Every config writes a rolling `checkpoints/last.ckpt` each epoch. For
+mid-epoch saves on preemptible instances, set
+`callbacks.last_checkpoint.params.every_n_train_steps`. COCO is read straight
+from the `train2017/` and `val2017/` image folders (annotations not needed).
+
+## Inference
+
+`main.py fit` stores the resolved config inside every checkpoint, so a
+checkpoint path is all inference needs. The model, the validation transform
+and the value range all come from it.
+
+| Task | Input | Output |
+|---|---|---|
+| `reconstruct` | image folder | `input\|reconstruction` PNGs + `metrics.json` (L1, MSE, PSNR) |
+| `encode` | image folder | `latents_00000.pt` shards (`{"latents", "names"}`) + `meta.json` (shape, mean/std, suggested scale factor) |
+| `decode` | latent shards | PNGs named after the source images |
+
+For the KL-VAE, `encode_kwargs: {sample: true}` uses posterior samples
+instead of means.
+
+## Extending
+
+To add a new component, write the class and reference it from a config:
+
+- **Model**: a `LightningModule` taking its sub-components as `{target,
+  params}` dicts. To support inference it needs `encode_latents(x)` and
+  `decode_latents(z)`.
+- **Dataset**: any `Dataset` returning `(image, index)`. A `transform`
+  parameter receives the built transform list. Expose `names` to name
+  inference outputs.
+- **LR schedule**: a function `(optimizer, total_steps, ...)`. Models pass
+  `total_steps` to targets that accept it.
+- **Callback / logger**: any Lightning callback or logger.
+
+## Tests
+
+```bash
+pytest tests/
+```
+
+`tests/test_config.py` covers the config system. `tests/test_pipeline.py`
+trains the debug configs on CPU and runs every inference task on the
+resulting checkpoints.

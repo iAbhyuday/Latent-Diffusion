@@ -1,68 +1,126 @@
-trainer:
-  name: "Coco17-16x16x8-kl"
-  train_batch_size: 32
-  val_batch_size: 32
-  max_epochs: 70
-  tensorboard_log_dir: "./logs"
-  lr: 4.5e-6
-  disc_lr: 2e-6
-  min_lr: 1e-7
-  device: "cuda"
-  warmup: False
-  warmup_steps: 0.05
-  load_ckpt: False
-  checkpoint_dir: "./models/"
-  # Discriminator config
-  disc_start: 10000  # Steps before enabling discriminator (warm-up)
-  disc_weight: 0.5   # Weight for adaptive discriminator balancing
-  adversarial_weight: 0.1  # Fixed adversarial loss weight (if not adaptive)
-  use_adaptive_weight: False  # Set True to use gradient-based adaptive weighting
-  grad_acc_steps: 2  # Gradient accumulation steps
-  # Optimizer config
-  weight_decay: 0.01  # AdamW weight decay
-  gradient_clip_val: 1.0  # Max gradient norm for clipping
-  d_weight_max: 50.0  # Max value for adaptive discriminator weight
+# KL-VAE + PatchGAN on COCO-17 at 128px -> 16x16x8 latents.
+#   python main.py fit -c configs/coco17-kl.yaml
+name: Coco17-16x16x8-kl
+data_root: ${env:DATA_ROOT,./data}
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+resolution: 128
+value_range: [-1.0, 1.0]   # images are normalized to this range (see transforms)
+
+model:
+  target: latent_diffusion.models.VAE
+  params:
+    encoder:
+      target: latent_diffusion.modules.Encoder
+      params:
+        resolution: ${resolution}
+        in_channels: 3
+        out_channels: 128
+        num_resblocks: 3
+        ch_factor: 64
+        ch_mult: [1, 2, 4, 4]
+        attn_resolutions: [16]
+    decoder:
+      target: latent_diffusion.modules.Decoder
+      params:
+        resolution: ${resolution}
+        in_channels: 8
+        out_channels: 3
+        num_resblocks: 3
+        attn_resolutions: [16]
+        ch: 64
+        ch_mult: [1, 2, 4, 4]
+    bottleneck_channels: 64
+    embed_dim: 8
+    discriminator:
+      target: latent_diffusion.modules.NLayerDiscriminator
+      params: {input_nc: 3, ndf: 64, n_layers: 3}
+    perceptual_loss:
+      target: lpips.LPIPS
+      params: {net: vgg}
+    kl_weight: 1e-5
+    perceptual_weight: 1.0
+    optimizer:
+      target: torch.optim.Adam
+      params: {lr: 4.5e-6, weight_decay: 0.01}
+    disc_optimizer:
+      target: torch.optim.Adam
+      params: {lr: 2e-6, weight_decay: 0.01}
+    scheduler:
+      target: latent_diffusion.lr_schedulers.warmup_cosine
+      params: {warmup: 0, min_lr: 1e-7}
+    disc_start: 10000          # generator steps before the adversarial loss
+    disc_weight: 0.5
+    adversarial_weight: 0.1
+    use_adaptive_weight: false
+    d_weight_max: 50.0
+    grad_acc_steps: 2
+    gradient_clip_val: 1.0     # VAE uses manual optimization: clip here, not in trainer
 
 data:
-  train_root: "./data/coco17/train2017"
-  train_ann: "./data/coco17/annotations/captions_train2017.json"
-  val_root: "./data/coco17/val2017"
-  val_ann: "./data/coco17/annotations/captions_val2017.json"
-
-encoder:
-  resolution: 128
-  in_channels: 3
-  out_channels: 128
-  num_resblocks: 3
-  ch_factor: 64
-  ch_mult: [1, 2, 4, 4]
-  attn_resolutions: [16]
-
-quantizer:
-  type: "kl"
+  target: latent_diffusion.data.DataModule
   params:
-    in_channels: 64
-    embed_dim: 8
-    beta: 1e-5
-    reduce_mean: True
+    batch_size: 32
+    val_batch_size: 32
+    num_workers: 4
+    train:
+      target: latent_diffusion.data.ImageFolder
+      params:
+        root: ${data_root}/coco17/train2017
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: ["${resolution}", "${resolution}"]}
+          - target: torchvision.transforms.RandomHorizontalFlip
+            params: {p: 0.5}
+          - target: torchvision.transforms.ToTensor
+          - target: torchvision.transforms.Normalize   # [0, 1] -> [-1, 1]
+            params: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
+    validation:
+      target: latent_diffusion.data.ImageFolder
+      params:
+        root: ${data_root}/coco17/val2017
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: ["${resolution}", "${resolution}"]}
+          - target: torchvision.transforms.ToTensor
+          - target: torchvision.transforms.Normalize
+            params: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
 
-decoder:
-  resolution: 128
-  in_channels: 8
-  out_channels: 3
-  num_resblocks: 3
-  attn_resolutions: [16]
-  ch: 64
-  ch_mult: [1, 2, 4, 4]
+trainer:
+  accelerator: auto
+  devices: 1
+  max_epochs: 70
+  precision: 16-mixed        # bf16-mixed on Ampere+ (A100, 3090/4090) avoids loss scaling
+  log_every_n_steps: 10
+  default_root_dir: ${output_dir}
 
-disc_config:
-  input_nc: 3
-  ndf: 64
-  n_layers: 3
+callbacks:
+  ema:
+    target: latent_diffusion.callbacks.EMA
+    params: {decay: 0.9999}
+  reconstructions:
+    target: latent_diffusion.callbacks.ImageReconstruction
+    params: {num_images: 16, value_range: "${value_range}"}
+  checkpoint:                 # best model by validation loss
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      monitor: val_loss
+      mode: min
+      save_top_k: 1
+      filename: "best-{epoch:02d}"
+  last_checkpoint:            # rolling last.ckpt for --resume
+    # Separate unmonitored callback on purpose: with save_last=True on the
+    # monitored one, Lightning only refreshes last.ckpt when val_loss improves.
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      filename: last
+      every_n_train_steps: null   # e.g. 2000: also save mid-epoch (preemptible instances)
 
-
-perceptual_loss:
-  layers: [1, 6, 11, 20, 29]
-  normalized: True
-  scale: 1.0
-
+logger:
+  target: pytorch_lightning.loggers.WandbLogger
+  params:
+    project: ${name}-LPIPS
+    name: ${name}
+    save_dir: ${output_dir}
+    log_model: false

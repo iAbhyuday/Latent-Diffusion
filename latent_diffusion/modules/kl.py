@@ -17,9 +17,13 @@ class KLBottleNeck(nn.Module):
         super(KLBottleNeck, self).__init__()
         self.conv = nn.Conv2d(in_channels, 2 * out_channels, kernel_size=1)
 
-    def forward(self, x):
+    def moments(self, x):
+        """Posterior mean and (clamped) log-variance."""
         mean, logvar = self.conv(x).chunk(2, 1)
-        logvar = torch.clamp(logvar, -30.0, 20.0)
+        return mean, torch.clamp(logvar, -30.0, 20.0)
+
+    def forward(self, x):
+        mean, logvar = self.moments(x)
         std = torch.exp(0.5 * logvar)
         z = self.sample(mean, std)
         # Compute KL divergence per sample

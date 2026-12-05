@@ -1,0 +1,24 @@
+# Images -> latent shards for training a diffusion model on.
+# Writes latents_00000.pt ... ({"latents": [N, C, h, w], "names": [...]})
+# and meta.json (shape, mean/std, suggested scale factor).
+#   python main.py infer -c configs/inference/encode.yaml \
+#       --set inference.checkpoint=runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+data_root: ${env:DATA_ROOT,./data}
+
+inference:
+  task: encode
+  checkpoint: ./runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+  output_dir: ./outputs/latents
+  device: auto
+  precision: 32
+  batch_size: 64
+  num_workers: 4
+  shard_size: 4096           # latents per .pt file
+  latent_dtype: float32      # float16 halves disk use
+  encode_kwargs: {}          # KL-VAE: {sample: true} stores posterior samples instead of means
+
+input:
+  target: latent_diffusion.data.ImageFolder
+  params:
+    root: ${data_root}/coco17/train2017
+    # transform: omitted -> the checkpoint's validation transform is used
