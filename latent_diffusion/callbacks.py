@@ -129,6 +129,45 @@ class ImageReconstruction(pl.Callback):
             )
 
 
+class SampleImages(pl.Callback):
+    """Log images sampled by a diffusion model (e.g. ``LatentDiffusion``).
+
+    Runs at the end of validation, so samples come from the EMA weights when
+    the EMA callback is active. Uses a fixed seed, so the same noise is
+    denoised every time and the grid shows training progress, not luck.
+    Needs the model's ``first_stage`` to decode; does nothing without it.
+
+    Args:
+        num_images: images per grid.
+        every_n_epochs: sample every N validation epochs.
+        seed: noise seed.
+        steps: sampling steps (default: the model's ``num_inference_steps``).
+    """
+
+    def __init__(self, num_images: int = 16, every_n_epochs: int = 1, seed: int = 0, steps: int = None):
+        super().__init__()
+        self.num_images = num_images
+        self.every_n_epochs = max(int(every_n_epochs), 1)
+        self.seed = seed
+        self.steps = steps
+
+    @torch.no_grad()
+    def on_validation_epoch_end(self, trainer, pl_module):
+        if trainer.sanity_checking or trainer.current_epoch % self.every_n_epochs != 0:
+            return
+        if not trainer.is_global_zero or getattr(pl_module, "first_stage", None) is None:
+            return
+        gen = torch.Generator().manual_seed(self.seed)
+        latents = pl_module.sample(self.num_images, generator=gen, steps=self.steps)
+        images = pl_module.to_unit(pl_module.decode(latents)).cpu()
+
+        logger = trainer.logger
+        if isinstance(logger, WandbLogger):
+            logger.log_image(key="val/samples", images=list(images), step=trainer.global_step)
+        elif isinstance(logger, TensorBoardLogger):
+            logger.experiment.add_images("Validation/Samples", images, trainer.global_step)
+
+
 class SaveConfig(pl.Callback):
     """Store the resolved run config in checkpoints and as ``config.yaml``.
 

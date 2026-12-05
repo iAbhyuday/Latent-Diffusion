@@ -1,7 +1,11 @@
 # Latent-Diffusion
 
-First-stage autoencoders for latent diffusion: a KL-VAE with a PatchGAN
-discriminator and a VQ-VAE, trained with PyTorch Lightning.
+Latent diffusion in two stages, trained with PyTorch Lightning:
+
+1. **Autoencoder (stage 1):** a KL-VAE with a PatchGAN discriminator, or a
+   VQ-VAE, that compresses images into small latents.
+2. **Latent diffusion (stage 2):** a `diffusers` U-Net trained to generate
+   those latents, decoded back to images by the frozen autoencoder.
 
 Training and inference are **driven entirely by YAML configs**. Code changes
 are only needed to add a new kind of component (a new model, dataset, loss,
@@ -38,11 +42,15 @@ python main.py infer -c configs/inference/reconstruct.yaml --set inference.check
 python main.py print-config -c configs/cifar10-kl-6gb.yaml
 ```
 
-Quick pipeline check (CPU, seconds, random images, no dataset needed):
+Quick pipeline checks (CPU, seconds, random data, no dataset needed):
 
 ```bash
-python main.py fit -c configs/debug/tiny-vq.yaml
+python main.py fit -c configs/debug/tiny-vq.yaml     # stage 1
+python main.py fit -c configs/debug/tiny-ldm.yaml    # stage 2
 ```
+
+On a Mac, add `--set trainer.accelerator=mps` to train on the Apple GPU
+(precision `32`, `16-mixed` and `bf16-mixed` all work there).
 
 ## Configs
 
@@ -54,8 +62,9 @@ python main.py fit -c configs/debug/tiny-vq.yaml
 | `configs/coco17-vq.yaml` | VQ-VAE (EMA codebook), 128px → 16×16×8 | COCO-17 |
 | `configs/coco17-vq-8x8.yaml` | earlier VQ-VAE variant | COCO-17 |
 | `configs/cifar10-vq.yaml` | VQ-VAE (EMA codebook), 32px | CIFAR-10 |
-| `configs/debug/*.yaml` | tiny versions for smoke tests | random images |
-| `configs/inference/*.yaml` | reconstruct / encode / decode | image folder or latent shards |
+| `configs/ldm/coco17-kl-uncond.yaml` | stage 2: unconditional latent diffusion (64M U-Net) | COCO-17 latents of `coco17-kl` |
+| `configs/debug/*.yaml` | tiny versions for smoke tests | random images / latents |
+| `configs/inference/*.yaml` | reconstruct / encode / decode / sample | image folder, latent shards or noise |
 
 ### Anatomy of a training config
 
@@ -228,6 +237,46 @@ unused for about 700 steps are re-seeded from encoder outputs
 (`dead_code_threshold`, 0 to disable). Watch `ppl` (codebook perplexity)
 during training.
 
+## Stage 2: latent diffusion
+
+A `LatentDiffusion` model trains a `diffusers` U-Net on latents precomputed by
+the `encode` task. The frozen autoencoder is only used to turn samples into
+images.
+
+```bash
+export FIRST_STAGE_CKPT=runs/Coco17-16x16x8-kl/checkpoints/final.ckpt   # or hf://<user>/<repo>@<commit>/...
+# 1. encode the training split (with flips) and the validation split
+python main.py infer -c configs/inference/encode.yaml --set inference.checkpoint=$FIRST_STAGE_CKPT inference.flip=true
+python main.py infer -c configs/inference/encode.yaml --set inference.checkpoint=$FIRST_STAGE_CKPT inference.output_dir=$DATA_ROOT/latents/coco17-kl/val input.params.root=$DATA_ROOT/coco17/val2017
+# 2. train the diffusion model
+python main.py fit -c configs/ldm/coco17-kl-uncond.yaml
+# 3. generate images
+python main.py infer -c configs/inference/sample.yaml --set inference.checkpoint=runs/ldm-coco17-kl-uncond/checkpoints/last.ckpt
+```
+
+- **Pin the autoencoder.** `last.ckpt` changes while stage 1 trains, and Hub
+  uploads overwrite it. Use a fixed file or an `hf://...@<commit>` path for
+  both encoding and `FIRST_STAGE_CKPT`.
+- **Matching is checked.** `encode` writes the checkpoint's sha256 to
+  `meta.json`. The diffusion model refuses to train if `first_stage` is a
+  different file, because latents from one autoencoder decode to garbage with
+  another.
+- **Scale factor:** it's read from `meta.json` (1 / latent std, so latents
+  have unit variance) and saved in every diffusion checkpoint. Inference needs
+  neither the latents nor `meta.json`.
+- **Flip augmentation:** `inference.flip=true` stores each image's mirror
+  too (`<name>__flip`), doubling the data. Random crops would need encoding
+  on the fly.
+- **Checkpoints stay small.** They hold only the U-Net (plus its EMA
+  weights); the autoencoder is loaded from `first_stage` when needed.
+- **Monitoring:**
+  - `val_loss` is deterministic (fixed noise and timesteps), with one curve
+    per timestep (`val_loss_t100`, `val_loss_t500`, `val_loss_t900`).
+  - `val/samples` in W&B shows the same seeded grid every few epochs, so
+    you see progress rather than luck.
+- **Options:** `prediction_type: v_prediction` and Min-SNR weighting
+  (`snr_gamma`) are config switches.
+
 ## Inference
 
 `main.py fit` stores the resolved config inside every checkpoint, so a
@@ -237,8 +286,9 @@ and the value range all come from it.
 | Task | Input | Output |
 |---|---|---|
 | `reconstruct` | image folder | `input\|reconstruction` PNGs + `metrics.json` (L1, MSE, PSNR) |
-| `encode` | image folder | `latents_00000.pt` shards (`{"latents", "names"}`) + `meta.json` (shape, mean/std, suggested scale factor) |
+| `encode` | image folder | `latents_00000.pt` shards (`{"latents", "names"}`) + `meta.json` (shape, mean/std, suggested scale factor, checkpoint sha256) |
 | `decode` | latent shards | PNGs named after the source images |
+| `sample` | a diffusion checkpoint | generated PNGs (+ latent shards with `save_latents: true`) |
 
 For the KL-VAE, `encode_kwargs: {sample: true}` uses posterior samples
 instead of means.
@@ -263,6 +313,12 @@ To add a new component, write the class and reference it from a config:
 pytest tests/
 ```
 
-`tests/test_config.py` covers the config system. `tests/test_pipeline.py`
-trains the debug configs on CPU and runs every inference task on the
-resulting checkpoints.
+| File | Covers |
+|---|---|
+| `tests/test_config.py` | the config system and every shipped config |
+| `tests/test_models.py` | quantizers, VAE losses, gradient accumulation, EMA |
+| `tests/test_pipeline.py` | training the debug autoencoders, then reconstruct / encode / decode |
+| `tests/test_hub_logging.py` | Hub upload (with a fake Hub client), `hf://` paths, resuming the logger run |
+| `tests/test_ldm.py` | stage 2: training targets, Min-SNR, the latent hash check, sampling, and stage 1 → encode → train → sample → decode end to end |
+
+All tests run on CPU with tiny models.

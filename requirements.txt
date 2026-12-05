@@ -5,6 +5,8 @@ wandb
 tensorboard
 lpips
 huggingface_hub
+diffusers            # stage 2: U-Net and noise schedulers
+transformers         # stage 2: CLIP text encoder (caption conditioning)
 einops
 pyyaml
 tqdm

@@ -13,6 +13,8 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
+# Name suffix the encode task gives latents of horizontally flipped images
+FLIP_SUFFIX = "__flip"
 
 
 class ImageFolder(Dataset):
