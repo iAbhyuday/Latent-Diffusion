@@ -116,11 +116,29 @@ callbacks:
       dirpath: ${output_dir}/checkpoints
       filename: last
       every_n_train_steps: null   # e.g. 2000: also save mid-epoch (preemptible instances)
+  lr_monitor:
+    target: pytorch_lightning.callbacks.LearningRateMonitor
+    params: {logging_interval: step}
+  wandb_watch:                # gradient histograms (no-op unless the logger is W&B)
+    target: latent_diffusion.callbacks.WandbWatch
+    params: {log: gradients, log_freq: 1000}
+  hub:                        # mirror checkpoints to the Hugging Face Hub
+    # Off until a repo is given: export HF_REPO_ID=<user>/<repo> (and HF_TOKEN),
+    # or --set callbacks.hub.params.repo_id=<user>/<repo>
+    target: latent_diffusion.callbacks.HubCheckpointUpload
+    params:
+      repo_id: ${env:HF_REPO_ID,null}
+      dirpath: ${output_dir}/checkpoints
+      patterns: [last.ckpt, "best-*.ckpt"]
+      every_n_epochs: 1
+      private: true
 
-logger:
+logger:                       # W&B: needs WANDB_API_KEY or `wandb login`; WANDB_MODE=offline logs locally
   target: pytorch_lightning.loggers.WandbLogger
   params:
-    project: ${name}-LPIPS
+    project: ${env:WANDB_PROJECT,latent-diffusion}
+    entity: ${env:WANDB_ENTITY,null}
     name: ${name}
+    tags: [coco17, kl-vae]
     save_dir: ${output_dir}
-    log_model: false
+    log_model: false          # checkpoints go to the Hugging Face Hub instead (callbacks.hub)

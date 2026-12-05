@@ -14,8 +14,14 @@ Training config sections (see configs/ and README.md):
     float32_matmul_precision  optional ("high" enables TF32 on Ampere+)
     resume               optional checkpoint to resume full training state from
     init_from            optional checkpoint to load model weights from (fresh run)
+
+Checkpoint paths may be local or on the Hugging Face Hub:
+hf://<owner>/<repo>[@revision]/<path/in/repo>. Resuming also continues the
+logger's run (same W&B run id / TensorBoard version) unless the logger config
+sets one explicitly.
 """
 import argparse
+import inspect
 import json
 import sys
 
@@ -23,7 +29,8 @@ import torch
 import pytorch_lightning as pl
 
 from latent_diffusion.callbacks import SaveConfig
-from latent_diffusion.config import dump_config, instantiate_from_config, load_config
+from latent_diffusion.config import dump_config, get_obj_from_str, instantiate_from_config, load_config
+from latent_diffusion.hub import resolve_checkpoint
 
 
 def parse_args(argv=None):
@@ -39,10 +46,39 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def build_trainer(cfg: dict) -> pl.Trainer:
+def _load_checkpoint_meta(path: str) -> dict:
+    try:  # mmap avoids reading every tensor just to get metadata
+        return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    except RuntimeError:
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def logger_config_for_resume(logger_cfg, ckpt_path: str):
+    """Point the logger at the run stored in ``ckpt_path`` (W&B run id or
+    TensorBoard version), so a resumed run keeps logging to the same curves."""
+    if not isinstance(logger_cfg, dict) or not ckpt_path:
+        return logger_cfg
+    params = dict(logger_cfg.get("params") or {})
+    if params.get("version") is not None or params.get("id") is not None:
+        return logger_cfg  # set explicitly in config
+    try:
+        accepts_version = "version" in inspect.signature(get_obj_from_str(logger_cfg["target"])).parameters
+    except (TypeError, ValueError):
+        accepts_version = False
+    version = _load_checkpoint_meta(ckpt_path).get("logger_version") if accepts_version else None
+    if version is None:
+        return logger_cfg
+    params["version"] = version
+    if logger_cfg["target"].endswith("WandbLogger"):
+        params.setdefault("resume", "allow")
+    print(f"resuming logger run {version!r} from {ckpt_path}")
+    return {**logger_cfg, "params": params}
+
+
+def build_trainer(cfg: dict, resume_from: str = None) -> pl.Trainer:
     callbacks = [instantiate_from_config(c) for c in (cfg.get("callbacks") or {}).values() if c]
     callbacks.append(SaveConfig(cfg))
-    logger_cfg = cfg.get("logger", True)
+    logger_cfg = logger_config_for_resume(cfg.get("logger", True), resume_from)
     logger = instantiate_from_config(logger_cfg) if isinstance(logger_cfg, dict) else logger_cfg
     return pl.Trainer(**(cfg.get("trainer") or {}), logger=logger, callbacks=callbacks)
 
@@ -54,7 +90,7 @@ def setup(cfg: dict):
         torch.set_float32_matmul_precision(cfg["float32_matmul_precision"])
     model = instantiate_from_config(cfg["model"])
     if cfg.get("init_from"):
-        state = torch.load(cfg["init_from"], map_location="cpu", weights_only=False)
+        state = torch.load(resolve_checkpoint(cfg["init_from"]), map_location="cpu", weights_only=False)
         missing, unexpected = model.load_state_dict(state.get("state_dict", state), strict=False)
         print(f"init_from {cfg['init_from']}: {len(missing)} missing, {len(unexpected)} unexpected keys")
     data = instantiate_from_config(cfg["data"])
@@ -75,11 +111,13 @@ def main(argv=None):
         return
 
     model, data = setup(cfg)
-    trainer = build_trainer(cfg)
     if args.command == "fit":
-        trainer.fit(model, datamodule=data, ckpt_path=args.resume or cfg.get("resume"))
+        resume = resolve_checkpoint(args.resume or cfg.get("resume"))
+        trainer = build_trainer(cfg, resume_from=resume)
+        trainer.fit(model, datamodule=data, ckpt_path=resume)
     else:
-        trainer.validate(model, datamodule=data, ckpt_path=args.ckpt)
+        trainer = build_trainer(cfg)
+        trainer.validate(model, datamodule=data, ckpt_path=resolve_checkpoint(args.ckpt))
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from torchvision.utils import save_image
 
 from latent_diffusion.config import get_obj_from_str, instantiate_from_config, load_config
 from latent_diffusion.data import build_dataset
+from latent_diffusion.hub import resolve_checkpoint
 
 TASKS = ("reconstruct", "encode", "decode")
 
@@ -47,8 +48,8 @@ def _autocast(device: torch.device, precision):
 
 
 def load_model(checkpoint: str, model_config: str = None, device="cpu"):
-    """Rebuild a model from a checkpoint (and its stored run config)."""
-    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    """Rebuild a model from a checkpoint (local path or hf://...)."""
+    ckpt = torch.load(resolve_checkpoint(checkpoint), map_location="cpu", weights_only=False)
     run_cfg = load_config(model_config) if model_config else ckpt.get("config")
     if run_cfg is None:
         raise ValueError(

@@ -123,6 +123,70 @@ mid-epoch saves on preemptible instances, set
 `callbacks.last_checkpoint.params.every_n_train_steps`. COCO is read straight
 from the `train2017/` and `val2017/` image folders (annotations not needed).
 
+## Monitoring with Weights & Biases
+
+All training configs log to W&B, in one project for every run, so they can be
+compared side by side.
+
+```bash
+export WANDB_API_KEY=...            # or: wandb login
+export WANDB_PROJECT=latent-diffusion WANDB_ENTITY=<team-or-user>   # both optional
+```
+
+Each run logs:
+
+- **Losses:** step and epoch losses (reconstruction, KL / commitment,
+  perceptual, GAN, `val/*`).
+- **Training state:** learning rates (`lr_monitor`), gradient histograms
+  (`wandb_watch`, every 1000 steps) and GPU/system metrics.
+- **Images:** input | reconstruction pairs from validation
+  (`val/reconstructions`).
+- **Config:** the full resolved config, as the run config, so runs can be
+  filtered by any setting.
+- **Hub link:** the Hugging Face repo URL (`hf_repo`) when the Hub upload is
+  on.
+
+`--resume` continues the **same W&B run**, using the run id stored in the
+checkpoint, so curves stay unbroken across spot-instance restarts. On a
+machine without internet, set `WANDB_MODE=offline` and run `wandb sync`
+later. To use TensorBoard instead:
+`--set 'logger={target: pytorch_lightning.loggers.TensorBoardLogger, params: {save_dir: runs}}'`.
+
+## Checkpoints on the Hugging Face Hub
+
+To mirror `last.ckpt` and `best-*.ckpt` to a Hub model repo while training,
+give the repo and a write token:
+
+```bash
+export HF_TOKEN=hf_...                       # or: huggingface-cli login
+export HF_REPO_ID=<user>/coco17-kl           # or: --set callbacks.hub.params.repo_id=<user>/coco17-kl
+python main.py fit -c configs/coco17-kl.yaml
+```
+
+- **Repo:** created as private if it doesn't exist. Auth problems stop the run
+  at startup, not hours later.
+- **When it uploads:** at each epoch start, only if checkpoints changed, in a
+  background thread, so training doesn't wait. It uploads again at the end and
+  when training is interrupted.
+- **What the repo holds:** it mirrors the local folder, so an old `best-*`
+  replaced locally is removed from the repo too. It also gets a `README.md`
+  (how to load and resume, plus the W&B link) and `config.yaml`.
+- **Settings:**
+  - `every_n_epochs`: upload less often.
+  - `check_every_n_train_steps`: also upload mid-epoch.
+  - `squash_history: true`: keep only the latest checkpoint versions, so old
+    ones stop using storage.
+- **Never put secrets in configs:** the resolved config, `${env:...}` values
+  included, is stored in checkpoints and uploaded.
+
+Anywhere a checkpoint is read, `hf://<user>/<repo>[@revision]/<path>` works.
+That makes it possible to resume on a fresh instance straight from the Hub:
+
+```bash
+python main.py fit -c configs/coco17-kl.yaml --resume hf://<user>/coco17-kl/checkpoints/last.ckpt
+python main.py infer -c configs/inference/reconstruct.yaml --set inference.checkpoint=hf://<user>/coco17-kl/checkpoints/last.ckpt
+```
+
 ## Inference
 
 `main.py fit` stores the resolved config inside every checkpoint, so a
