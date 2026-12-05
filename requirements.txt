@@ -4,6 +4,7 @@ pytorch-lightning
 wandb
 tensorboard
 lpips
+huggingface_hub
 einops
 pyyaml
 tqdm

@@ -1,10 +1,13 @@
 """Lightning callbacks referenced from configs (``callbacks:`` section)."""
+import fnmatch
 import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 import pytorch_lightning as pl
 from pytorch_lightning.loggers import TensorBoardLogger, WandbLogger
-from pytorch_lightning.utilities import rank_zero_only
+from pytorch_lightning.utilities import rank_zero_info, rank_zero_only, rank_zero_warn
 
 from latent_diffusion.config import dump_config
 
@@ -106,9 +109,13 @@ class ImageReconstruction(pl.Callback):
 
         logger = trainer.logger
         if isinstance(logger, WandbLogger):
-            import wandb
-            pairs = [wandb.Image(torch.cat([o, r], dim=2)) for o, r in zip(images, recon)]
-            logger.experiment.log({"reconstructions": pairs, "trainer/global_step": trainer.global_step})
+            # Same step axis as the scalar metrics ("trainer/global_step")
+            logger.log_image(
+                key="val/reconstructions",
+                images=[torch.cat([o, r], dim=2) for o, r in zip(images, recon)],
+                step=trainer.global_step,
+                caption=["input | reconstruction"] * len(images),
+            )
         elif isinstance(logger, TensorBoardLogger):
             logger.experiment.add_images(
                 "Validation/Reconstruction", torch.cat([images, recon], dim=0), trainer.global_step
@@ -119,7 +126,14 @@ class SaveConfig(pl.Callback):
     """Store the resolved run config in checkpoints and as ``config.yaml``.
 
     ``main.py`` attaches this automatically, so a checkpoint alone is enough to
-    rebuild its model and preprocessing for inference.
+    rebuild its model and preprocessing for inference. It also:
+
+    * logs the full config as the logger's hyperparameters (the W&B run config),
+    * stores the logger's run id (``checkpoint["logger_version"]``) so
+      ``main.py fit --resume`` continues the same W&B / TensorBoard run.
+
+    Resolved values (including ``${env:...}``) end up in checkpoints and on the
+    Hub if you push there, so never put secrets in configs.
     """
 
     def __init__(self, config: dict):
@@ -128,6 +142,11 @@ class SaveConfig(pl.Callback):
 
     def on_save_checkpoint(self, trainer, pl_module, checkpoint):
         checkpoint["config"] = self.config
+        if trainer.logger is not None:
+            try:
+                checkpoint["logger_version"] = trainer.logger.version
+            except Exception:  # logger without a meaningful version
+                pass
 
     @rank_zero_only
     def on_fit_start(self, trainer, pl_module):
@@ -135,3 +154,240 @@ class SaveConfig(pl.Callback):
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "config.yaml"), "w", encoding="utf-8") as f:
             f.write(dump_config(self.config))
+        if trainer.logger is not None:
+            try:
+                trainer.logger.log_hyperparams(self.config)
+            except Exception as err:
+                rank_zero_warn(f"could not log the run config to {type(trainer.logger).__name__}: {err}")
+
+
+class WandbWatch(pl.Callback):
+    """Log gradient (and optionally parameter) histograms to W&B.
+
+    No-op unless the logger is a ``WandbLogger``.
+
+    Args:
+        log: "gradients", "parameters", "all" or None.
+        log_freq: log every N optimizer steps.
+        log_graph: also log the model graph.
+    """
+
+    def __init__(self, log: str = "gradients", log_freq: int = 1000, log_graph: bool = False):
+        super().__init__()
+        self.log, self.log_freq, self.log_graph = log, log_freq, log_graph
+
+    def on_fit_start(self, trainer, pl_module):
+        if isinstance(trainer.logger, WandbLogger):
+            trainer.logger.watch(pl_module, log=self.log, log_freq=self.log_freq,
+                                 log_graph=self.log_graph)
+
+
+class HubCheckpointUpload(pl.Callback):
+    """Mirror checkpoint files to a Hugging Face Hub model repo while training.
+
+    At the start of every ``every_n_epochs``-th epoch (and at the end of
+    training), files in ``dirpath`` matching ``patterns`` that changed since
+    the last upload are copied to a staging folder and uploaded in a
+    background thread, so training does not wait on the network. The repo
+    mirrors the local files: a checkpoint deleted locally (e.g. an older
+    ``best-*``) is deleted from the repo in the same commit.
+
+    Copying happens at points where no checkpoint is being written, so an
+    upload never sees a half-written file. It needs free disk space for one
+    extra copy of the uploaded checkpoints.
+
+    Authentication: ``HF_TOKEN`` env var or ``huggingface-cli login``. There
+    is deliberately no ``token`` param: configs are stored in checkpoints and
+    uploaded.
+
+    Args:
+        repo_id: ``"owner/name"``. ``None`` disables the callback, so configs
+            can carry it switched off (e.g. ``${env:HF_REPO_ID,null}``).
+        dirpath: local checkpoint folder (same as the ModelCheckpoint dirpath).
+        patterns: filename globs to upload.
+        path_in_repo: folder in the repo to upload into.
+        every_n_epochs: upload at most once per this many epochs.
+        check_every_n_train_steps: also check for changed files every N steps
+            (pair with ModelCheckpoint ``every_n_train_steps``).
+        private: create the repo as private if it does not exist.
+        revision: branch to push to (default: main).
+        model_card: upload a README.md (with how to load/resume and the W&B
+            run link) and config.yaml at the start of training.
+        squash_history: after each upload, squash the repo history to a single
+            commit so old checkpoint versions stop counting against storage.
+    """
+
+    def __init__(
+        self,
+        repo_id: str = None,
+        dirpath: str = None,
+        patterns: tuple = ("last.ckpt", "best-*.ckpt"),
+        path_in_repo: str = "checkpoints",
+        every_n_epochs: int = 1,
+        check_every_n_train_steps: int = None,
+        private: bool = True,
+        revision: str = None,
+        model_card: bool = True,
+        squash_history: bool = False,
+    ):
+        super().__init__()
+        self.repo_id = repo_id
+        self.dirpath = dirpath
+        self.patterns = list(patterns)
+        self.path_in_repo = path_in_repo
+        self.every_n_epochs = max(int(every_n_epochs), 1)
+        self.check_every_n_train_steps = check_every_n_train_steps
+        self.private = private
+        self.revision = revision
+        self.model_card = model_card
+        self.squash_history = squash_history
+        self.repo_url = None
+        self._api = None
+        self._executor = None
+        self._future = None
+        self._uploaded = {}
+
+    # ---- helpers -----------------------------------------------------------
+    def _active(self, trainer) -> bool:
+        return bool(self.repo_id) and trainer.is_global_zero and self._api is not None
+
+    @property
+    def _staging(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(self.dirpath)), ".hub_upload_staging")
+
+    def _snapshot(self) -> dict:
+        if not os.path.isdir(self.dirpath):
+            return {}
+        snap = {}
+        for name in sorted(os.listdir(self.dirpath)):
+            path = os.path.join(self.dirpath, name)
+            if os.path.isfile(path) and any(fnmatch.fnmatch(name, p) for p in self.patterns):
+                st = os.stat(path)
+                snap[name] = (st.st_mtime_ns, st.st_size)
+        return snap
+
+    def _collect(self):
+        """Wait for the in-flight upload and record what it uploaded."""
+        if self._future is None:
+            return
+        try:
+            self._uploaded = self._future.result()
+        except Exception as err:  # never crash training over an upload
+            rank_zero_warn(f"Hugging Face upload to {self.repo_id} failed: {err}")
+        self._future = None
+
+    def _upload_job(self, staging: str, message: str, snap: dict) -> dict:
+        self._api.upload_folder(
+            repo_id=self.repo_id,
+            folder_path=staging,
+            path_in_repo=self.path_in_repo,
+            commit_message=message,
+            revision=self.revision,
+            delete_patterns=self.patterns,
+        )
+        if self.squash_history:
+            self._api.super_squash_history(repo_id=self.repo_id, branch=self.revision,
+                                           commit_message=f"squash: {message}")
+        return snap
+
+    def _maybe_upload(self, message: str, wait: bool = False):
+        if self._future is not None:
+            if not self._future.done() and not wait:
+                rank_zero_info("Hugging Face upload still running; skipping this one")
+                return
+            self._collect()
+        snap = self._snapshot()
+        if snap and snap != self._uploaded:
+            shutil.rmtree(self._staging, ignore_errors=True)
+            os.makedirs(self._staging)
+            for name in snap:
+                shutil.copy2(os.path.join(self.dirpath, name), os.path.join(self._staging, name))
+            self._future = self._executor.submit(self._upload_job, self._staging, message, snap)
+        if wait:
+            self._collect()
+
+    def _model_card(self, trainer, config: dict) -> str:
+        name = config.get("name", self.repo_id) if config else self.repo_id
+        target = (config or {}).get("model", {}).get("target", "?")
+        ckpt = f"hf://{self.repo_id}/{self.path_in_repo}/last.ckpt"
+        lines = [
+            "---", "tags: [latent-diffusion, autoencoder, pytorch-lightning]", "---", "",
+            f"# {name}", "",
+            f"Checkpoints of `{target}` written by `main.py fit` and mirrored here while training.",
+            f"`config.yaml` is the resolved training config; every checkpoint also embeds it.", "",
+        ]
+        if isinstance(trainer.logger, WandbLogger):
+            try:
+                lines += [f"Training curves: {trainer.logger.experiment.url}", ""]
+            except Exception:
+                pass
+        lines += [
+            "```bash",
+            "# reconstruct images / encode latents with this model",
+            f"python main.py infer -c configs/inference/reconstruct.yaml --set inference.checkpoint={ckpt}",
+            "# resume training",
+            f"python main.py fit -c config.yaml --resume {ckpt}",
+            "```", "",
+        ]
+        return "\n".join(lines)
+
+    # ---- hooks -------------------------------------------------------------
+    def setup(self, trainer, pl_module, stage):
+        if stage != "fit" or not self.repo_id or not trainer.is_global_zero:
+            return
+        if not self.dirpath:
+            raise ValueError("HubCheckpointUpload needs `dirpath` (the ModelCheckpoint folder)")
+        from huggingface_hub import HfApi
+
+        self._api = HfApi()
+        # Fail fast on auth / permission problems instead of after hours of training
+        self.repo_url = str(self._api.create_repo(self.repo_id, private=self.private, exist_ok=True))
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hf-upload")
+        rank_zero_info(f"Checkpoints in {self.dirpath} will be uploaded to {self.repo_url}")
+
+    def on_fit_start(self, trainer, pl_module):
+        if not self._active(trainer):
+            return
+        if isinstance(trainer.logger, WandbLogger):
+            try:
+                trainer.logger.experiment.config.update({"hf_repo": self.repo_url}, allow_val_change=True)
+            except Exception as err:
+                rank_zero_warn(f"could not add the Hub link to the W&B run: {err}")
+        if self.model_card:
+            from huggingface_hub import CommitOperationAdd
+
+            config = next((cb.config for cb in trainer.callbacks if isinstance(cb, SaveConfig)), None)
+            ops = [CommitOperationAdd("README.md", self._model_card(trainer, config).encode())]
+            if config is not None:
+                ops.append(CommitOperationAdd("config.yaml", dump_config(config).encode()))
+            self._future = self._executor.submit(
+                lambda: (self._api.create_commit(repo_id=self.repo_id, operations=ops,
+                                                 commit_message="model card and config",
+                                                 revision=self.revision), self._uploaded)[1]
+            )
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        epoch = trainer.current_epoch
+        if self._active(trainer) and epoch > 0 and epoch % self.every_n_epochs == 0:
+            self._maybe_upload(f"checkpoints after epoch {epoch - 1}")
+
+    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+        n = self.check_every_n_train_steps
+        if self._active(trainer) and n and batch_idx > 0 and trainer.global_step % n == 0:
+            self._maybe_upload(f"checkpoints at step {trainer.global_step}")
+
+    def on_fit_end(self, trainer, pl_module):
+        if self._active(trainer):
+            self._maybe_upload(f"final checkpoints (epoch {trainer.current_epoch})", wait=True)
+
+    def on_exception(self, trainer, pl_module, exception):
+        if self._active(trainer):
+            rank_zero_info("training stopped by an exception; uploading the latest checkpoints")
+            self._maybe_upload("checkpoints at interruption", wait=True)
+
+    def teardown(self, trainer, pl_module, stage):
+        if self._executor is not None:
+            self._collect()
+            self._executor.shutdown(wait=True)
+            self._executor = None
+            shutil.rmtree(self._staging, ignore_errors=True)
