@@ -11,6 +11,7 @@ inference:
   output_dir: ./outputs/latents
   device: auto
   precision: 32
+  use_ema: true              # use EMA weights if the checkpoint has them (false: raw training weights)
   batch_size: 64
   num_workers: 4
   shard_size: 4096           # latents per .pt file

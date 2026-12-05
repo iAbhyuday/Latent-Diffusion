@@ -51,7 +51,9 @@ class Encoder(nn.Module):
                 block_in = block_out
             down_block.add_module(f"resblock_{i}", block)
             if current_resolution in self.attn_resolution:
-                down_block.add_module(f"attnblock_{i}", AttnBlock(block_out))
+                # One attention block per ResBlock (as in the decoder)
+                down_block.add_module(f"attnblock_{i}", nn.ModuleList(
+                    AttnBlock(block_out) for _ in range(self.num_resblock)))
 
             if i != len(self.ch_mult)-1:
                 down_block.add_module(
@@ -94,7 +96,7 @@ class Encoder(nn.Module):
                 h = self.layers[f"DownBlock_{i}"][f"resblock_{i}"][f"resblock_{i}_{j}"](h)
 
                 if f"attnblock_{i}" in self.layers[f"DownBlock_{i}"].keys():
-                    _, h = self.layers[f"DownBlock_{i}"][f"attnblock_{i}"](h)
+                    _, h = self.layers[f"DownBlock_{i}"][f"attnblock_{i}"][j](h)
 
             if "downblock" in self.layers[f"DownBlock_{i}"].keys():
                 h = self.layers[f"DownBlock_{i}"]["downblock"](h)

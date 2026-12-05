@@ -17,21 +17,26 @@ class EMA(pl.Callback):
 
     The EMA weights are saved in every checkpoint under
     ``checkpoint["callbacks"]["EMA"]["ema_state"]`` (parameter name -> tensor)
-    and restored on resume, so a preempted run keeps its average.
+    and restored on resume, so a preempted run keeps its average. Inference
+    uses them by default (``inference.use_ema``), and validation (hence
+    "best" checkpoint selection) runs on them, so both see the same model.
 
     Args:
         decay: EMA decay per update.
         update_every: update once every N optimizer steps.
-        include: substrings; parameters whose name contains any of them are
-            averaged.
+        include: substrings; if given, only parameters whose name contains one
+            of them are averaged. Default: every trainable parameter.
+        exclude: substrings of parameter names never averaged (the
+            discriminator is not part of the autoencoder).
     """
 
     def __init__(self, decay: float = 0.9999, update_every: int = 1,
-                 include: tuple = ("encoder", "decoder")):
+                 include: tuple = None, exclude: tuple = ("discriminator",)):
         super().__init__()
         self.decay = decay
         self.update_every = update_every
-        self.include = tuple(include)
+        self.include = tuple(include) if include else None
+        self.exclude = tuple(exclude or ())
         self.ema_state = {}
         self.backup = {}
 
@@ -47,7 +52,9 @@ class EMA(pl.Callback):
 
     def _tracked(self, pl_module):
         for name, param in pl_module.named_parameters():
-            if param.requires_grad and any(s in name for s in self.include):
+            if not param.requires_grad or any(s in name for s in self.exclude):
+                continue
+            if self.include is None or any(s in name for s in self.include):
                 yield name, param
 
     @torch.no_grad()

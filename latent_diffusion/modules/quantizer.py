@@ -44,9 +44,9 @@ class VectorQuantizer(nn.Module):
         flat_z = z.view(-1, self.embed_dim)
         # (N, n)
         dist = (
-            (flat_z**2).sum(1)
-            + (self.codebook.weight**2).sum(1)
-            - 2 * (flat_z @ self.codebook.weight.T)
+            (flat_z**2).sum(1, keepdim=True)          # (N, 1)
+            + (self.codebook.weight**2).sum(1)        # (n,)
+            - 2 * (flat_z @ self.codebook.weight.T)   # (N, n)
         )
         # (N, )
         encoding = torch.argmin(dist, dim=1).unsqueeze(1)
@@ -81,6 +81,11 @@ class EMAQuantizer(nn.Module):
         commit_cost (float): Commitment loss weight (beta).
         decay (float): EMA decay rate for codebook updates.
         eps (float): Small constant for numerical stability.
+        dead_code_threshold (float): a code whose EMA usage count falls below
+            this is re-seeded from a random encoder output of the current
+            batch (0 disables). Usage counts start at 1 and decay by
+            ``decay`` per step while unused, so 1e-3 restarts a code after
+            ~700 unused steps at decay 0.99.
     """
     def __init__(
         self,
@@ -89,73 +94,73 @@ class EMAQuantizer(nn.Module):
         commit_cost: float = 0.25,
         decay: float = 0.99,
         eps: float = 1e-5,
+        dead_code_threshold: float = 1e-3,
     ):
         super(EMAQuantizer, self).__init__()
         self.embed_dim = embed_dim
         self.codebook_size = codebook_size
         self.commit_cost = commit_cost
-
-        self.register_buffer(
-            "codebook", torch.randn(codebook_size, embed_dim)
-        )
-        self.register_buffer("n_i", torch.zeros(codebook_size))
-        self.register_buffer("e_i", self.codebook.clone())
         self.decay = decay
         self.eps = eps
+        self.dead_code_threshold = dead_code_threshold
 
-        nn.init.uniform_(
-            self.codebook.data, 
-            -1.0 / self.codebook_size, 
-            1.0 / self.codebook_size
+        codebook = torch.empty(codebook_size, embed_dim).uniform_(
+            -1.0 / codebook_size, 1.0 / codebook_size
         )
+        self.register_buffer("codebook", codebook)
+        # EMA statistics start consistent with the codebook (codebook == e_i / n_i):
+        # with n_i = 0, the first update divided unused codes by ~eps and they exploded.
+        self.register_buffer("n_i", torch.ones(codebook_size))
+        self.register_buffer("e_i", codebook.clone())
 
     def forward(self, z):
-        b, c, h, w = z.shape
-        flat_z = z.view(-1, self.embed_dim)   # (N, d)
+        # (B, C, H, W) -> (B*H*W, C): one vector per spatial position
+        z_last = z.permute(0, 2, 3, 1).contiguous()
+        shape = z_last.shape
 
-        # Compute distances
-        dist = (
-            flat_z.pow(2).sum(1, keepdim=True)
-            + self.codebook.pow(2).sum(1)
-            - 2 * flat_z @ self.codebook.T
-        )
+        # Distances, assignments and EMA statistics in fp32, even under autocast
+        with torch.autocast(device_type=z.device.type, enabled=False):
+            flat_z = z_last.view(-1, self.embed_dim).float()   # (N, d)
+            dist = (
+                flat_z.pow(2).sum(1, keepdim=True)
+                + self.codebook.pow(2).sum(1)
+                - 2 * flat_z @ self.codebook.T
+            )
+            encoding = torch.argmin(dist, dim=1)
+            idx = F.one_hot(encoding, num_classes=self.codebook_size).float()
+            code = (idx @ self.codebook).view(shape)
 
-        # Encoding indices
-        encoding = torch.argmin(dist, dim=1)
-        idx = F.one_hot(encoding, num_classes=self.codebook_size).type(flat_z.dtype)
+            if self.training:
+                with torch.no_grad():
+                    self.n_i.mul_(self.decay).add_(idx.sum(0), alpha=1 - self.decay)
+                    self.e_i.mul_(self.decay).add_(idx.T @ flat_z, alpha=1 - self.decay)
+                    # Laplace smoothing keeps every count > 0
+                    n = self.n_i.sum()
+                    smoothed = (self.n_i + self.eps) / (n + self.codebook_size * self.eps) * n
+                    self.codebook.copy_(self.e_i / smoothed.unsqueeze(1))
+                    self._restart_dead_codes(flat_z)
 
-        # Quantized output
-        code = idx @ self.codebook
-        code = code.view(z.shape)
+            avg_probs = idx.mean(0)
+            perplexity = torch.exp(-torch.sum(avg_probs * torch.log(avg_probs + 1e-10)))
 
-        if self.training:
-            with torch.no_grad():
-                # EMA cluster sizes
-                encodings_sum = idx.sum(0)  # (n,)
-                self.n_i.mul_(self.decay).add_(encodings_sum, alpha=1 - self.decay)
+        code = code.to(z_last.dtype)
+        commitment_loss = self.commit_cost * F.mse_loss(z_last, code.detach())
+        # straight-through estimator
+        code = z_last + (code - z_last).detach()
+        return code.permute(0, 3, 1, 2).contiguous(), commitment_loss, None, perplexity
 
-                # EMA embedding sum
-                embed_sum = idx.T @ flat_z  # (n, d)
-                self.e_i.mul_(self.decay).add_(embed_sum, alpha=1 - self.decay)
-
-                # Laplace smoothing
-                n = self.n_i.sum()
-                smoothed_cluster_size = (
-                    (self.n_i + self.eps) 
-                    / (n + self.codebook_size * self.eps) * n
-                )
-                embed_normalized = self.e_i / smoothed_cluster_size.unsqueeze(1)
-                self.codebook.data.copy_(embed_normalized)
-
-        commitment_loss = self.commit_cost * F.mse_loss(z, code.detach())
-
-        code = z + (code - z).detach()
-
-
-        avg_probs = idx.mean(0)
-        perplexity = torch.exp(-torch.sum(avg_probs * torch.log(avg_probs + 1e-10)))
-
-        return code, commitment_loss, None, perplexity
+    @torch.no_grad()
+    def _restart_dead_codes(self, flat_z):
+        if not self.dead_code_threshold:
+            return
+        dead = self.n_i < self.dead_code_threshold
+        num_dead = int(dead.sum())
+        if num_dead == 0:
+            return
+        picks = torch.randint(0, flat_z.shape[0], (num_dead,), device=flat_z.device)
+        self.codebook[dead] = flat_z[picks]
+        self.e_i[dead] = flat_z[picks]
+        self.n_i[dead] = 1.0
 
 
 class GumbelQuantizer(nn.Module):
@@ -194,8 +199,12 @@ class GumbelQuantizer(nn.Module):
         code = einsum("b n h w, n d -> b d h w", soft_logits, self.codebook.weight)
         qy = nn.functional.softmax(logits, dim=1)
         loss = self.kld_scale * torch.sum(qy * torch.log(qy * self.codebook_size + 1e-10), dim=1).mean()
-        
-        return code, loss, None, soft_logits.argmax(1)
+
+        # Codebook usage perplexity (a scalar, like the other quantizers return)
+        assignments = F.one_hot(logits.argmax(1), self.codebook_size).float()
+        avg_probs = assignments.flatten(0, 2).mean(0)
+        perplexity = torch.exp(-torch.sum(avg_probs * torch.log(avg_probs + 1e-10)))
+        return code, loss, None, perplexity
 
 
 
