@@ -12,7 +12,6 @@ model:
       params: {num_resblocks: 1, ch_factor: 32, ch_mult: [1, 2], out_channels: 16, attn_resolutions: [16]}
     decoder:
       params: {num_resblocks: 1, ch: 32, ch_mult: [1, 2], in_channels: 4, attn_resolutions: [16]}
-    bottleneck_channels: 8
     embed_dim: 4
     discriminator:
       params: {ndf: 16, n_layers: 2}

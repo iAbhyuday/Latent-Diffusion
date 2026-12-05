@@ -70,7 +70,7 @@ model:                                      # any LightningModule
   target: latent_diffusion.models.VAE
   params:
     encoder: {target: latent_diffusion.modules.Encoder, params: {...}}
-    optimizer: {target: torch.optim.Adam, params: {lr: 4.5e-6}}
+    optimizer: {target: torch.optim.Adam, params: {lr: 2.9e-4, betas: [0.5, 0.9]}}
     scheduler: {target: latent_diffusion.lr_schedulers.warmup_cosine, params: {warmup: 0}}
     ...
 data:                                       # any LightningDataModule
@@ -186,6 +186,33 @@ That makes it possible to resume on a fresh instance straight from the Hub:
 python main.py fit -c configs/coco17-kl.yaml --resume hf://<user>/coco17-kl/checkpoints/last.ckpt
 python main.py infer -c configs/inference/reconstruct.yaml --set inference.checkpoint=hf://<user>/coco17-kl/checkpoints/last.ckpt
 ```
+
+## Losses and checkpoints
+
+KL-VAE, per image:
+`rec = L1 + perceptual_weight · LPIPS` (means over pixels),
+`loss = rec / exp(logvar) + logvar + kl_weight · KL / num_pixels + d_weight · GAN`.
+
+- **`kl_weight`:** KL is summed over latent elements and divided by the number
+  of image values. That makes `kl_weight` match the original Latent Diffusion
+  convention, where `1e-6` is standard.
+- **`d_weight`:** set adaptively (`use_adaptive_weight: true`) by balancing
+  gradients at the decoder's last layer, so it doesn't depend on how the
+  losses are scaled.
+- **Gradient accumulation:** `grad_acc_steps` averages over the micro-batches
+  of each step, and the last partial group of an epoch also steps.
+- **Validation:** it decodes the posterior mean, so it's deterministic, and
+  logs `val_rec` (plain L1 + LPIPS), `val_psnr`, `val_l1`, `val_lpips`,
+  `val_kl` and `val_loss`. The KL configs choose "best" checkpoints by
+  `val_rec`.
+- **EMA:** it averages every autoencoder parameter (`callbacks.ema`), and
+  validation runs on the averaged weights. They're saved in every checkpoint,
+  and inference uses them unless `inference.use_ema: false`.
+
+VQ-VAE: the EMA codebook quantizes one vector per spatial position. Codes
+unused for about 700 steps are re-seeded from encoder outputs
+(`dead_code_threshold`, 0 to disable). Watch `ppl` (codebook perplexity)
+during training.
 
 ## Inference
 

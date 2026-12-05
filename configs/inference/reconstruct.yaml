@@ -10,6 +10,7 @@ inference:
   output_dir: ./outputs/reconstruct
   device: auto               # cuda > mps > cpu
   precision: 32              # or bf16 / 16 (autocast)
+  use_ema: true              # use EMA weights if the checkpoint has them (false: raw training weights)
   batch_size: 16
   num_workers: 4
   side_by_side: true         # false: save only the reconstruction

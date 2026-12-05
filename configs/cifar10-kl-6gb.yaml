@@ -13,6 +13,9 @@ model:
       params: {n_layers: 2}      # fewer layers for 32x32 images
     grad_acc_steps: 4            # 4 x 32 = effective batch 128
 
+trainer:
+  precision: 16-mixed          # GTX 16xx has no bf16
+
 data:
   params:
     batch_size: 32

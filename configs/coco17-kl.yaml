@@ -29,7 +29,6 @@ model:
         attn_resolutions: [16]
         ch: 64
         ch_mult: [1, 2, 4, 4]
-    bottleneck_channels: 64
     embed_dim: 8
     discriminator:
       target: latent_diffusion.modules.NLayerDiscriminator
@@ -37,38 +36,43 @@ model:
     perceptual_loss:
       target: lpips.LPIPS
       params: {net: vgg}
-    kl_weight: 1e-5
+    kl_weight: 1e-6            # Latent Diffusion convention (KL / pixels, see VAE docstring)
     perceptual_weight: 1.0
     optimizer:
       target: torch.optim.Adam
-      params: {lr: 4.5e-6, weight_decay: 0.01}
+      # LDM rule: base 4.5e-6 x effective batch (32 x 2 accumulation) = 2.9e-4
+      params: {lr: 2.9e-4, betas: [0.5, 0.9]}
     disc_optimizer:
       target: torch.optim.Adam
-      params: {lr: 2e-6, weight_decay: 0.01}
+      params: {lr: 2.9e-4, betas: [0.5, 0.9]}
     scheduler:
       target: latent_diffusion.lr_schedulers.warmup_cosine
       params: {warmup: 0, min_lr: 1e-7}
     disc_start: 10000          # generator steps before the adversarial loss
     disc_weight: 0.5
     adversarial_weight: 0.1
-    use_adaptive_weight: false
-    d_weight_max: 50.0
+    use_adaptive_weight: true  # balances GAN vs reconstruction gradients (as in LDM)
+    d_weight_max: 1e4
     grad_acc_steps: 2
     gradient_clip_val: 1.0     # VAE uses manual optimization: clip here, not in trainer
+    value_range: "${value_range}" # for PSNR
 
 data:
   target: latent_diffusion.data.DataModule
   params:
     batch_size: 32
     val_batch_size: 32
-    num_workers: 4
+    num_workers: 8
+    persistent_workers: true     # keep workers alive between epochs
     train:
       target: latent_diffusion.data.ImageFolder
       params:
         root: ${data_root}/coco17/train2017
         transform:
-          - target: torchvision.transforms.Resize
-            params: {size: ["${resolution}", "${resolution}"]}
+          - target: torchvision.transforms.Resize        # short side -> resolution (keeps aspect ratio)
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.RandomCrop
+            params: {size: "${resolution}"}
           - target: torchvision.transforms.RandomHorizontalFlip
             params: {p: 0.5}
           - target: torchvision.transforms.ToTensor
@@ -80,7 +84,9 @@ data:
         root: ${data_root}/coco17/val2017
         transform:
           - target: torchvision.transforms.Resize
-            params: {size: ["${resolution}", "${resolution}"]}
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.CenterCrop
+            params: {size: "${resolution}"}
           - target: torchvision.transforms.ToTensor
           - target: torchvision.transforms.Normalize
             params: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
@@ -89,7 +95,7 @@ trainer:
   accelerator: auto
   devices: 1
   max_epochs: 70
-  precision: 16-mixed        # bf16-mixed on Ampere+ (A100, 3090/4090) avoids loss scaling
+  precision: bf16-mixed      # Ampere+ (A100, 3090/4090, H100); 16-mixed for older GPUs
   log_every_n_steps: 10
   default_root_dir: ${output_dir}
 
@@ -104,7 +110,7 @@ callbacks:
     target: pytorch_lightning.callbacks.ModelCheckpoint
     params:
       dirpath: ${output_dir}/checkpoints
-      monitor: val_loss
+      monitor: val_rec          # plain L1 + LPIPS on the posterior mean
       mode: min
       save_top_k: 1
       filename: "best-{epoch:02d}"

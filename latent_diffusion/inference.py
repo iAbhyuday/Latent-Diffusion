@@ -47,8 +47,21 @@ def _autocast(device: torch.device, precision):
     return torch.autocast(device_type=device.type, dtype=dtype)
 
 
-def load_model(checkpoint: str, model_config: str = None, device="cpu"):
-    """Rebuild a model from a checkpoint (local path or hf://...)."""
+def ema_weights(ckpt: dict):
+    """EMA weights stored by the EMA callback in a checkpoint, or None."""
+    for state in (ckpt.get("callbacks") or {}).values():
+        if isinstance(state, dict) and state.get("ema_state"):
+            return state["ema_state"]
+    return None
+
+
+def load_model(checkpoint: str, model_config: str = None, device="cpu", use_ema: bool = True):
+    """Rebuild a model from a checkpoint (local path or hf://...).
+
+    With ``use_ema`` (default), parameters averaged by the EMA callback replace
+    the raw training weights. Returns ``(model, run_cfg, weights)`` where
+    ``weights`` is "ema" or "raw".
+    """
     ckpt = torch.load(resolve_checkpoint(checkpoint), map_location="cpu", weights_only=False)
     run_cfg = load_config(model_config) if model_config else ckpt.get("config")
     if run_cfg is None:
@@ -57,8 +70,15 @@ def load_model(checkpoint: str, model_config: str = None, device="cpu"):
             "set inference.model_config to the training YAML"
         )
     model = instantiate_from_config(run_cfg["model"])
-    model.load_state_dict(ckpt["state_dict"])
-    return model.eval().to(device), run_cfg
+    state = dict(ckpt["state_dict"])
+    ema = ema_weights(ckpt) if use_ema else None
+    if ema:
+        unknown = set(ema) - set(state)
+        if unknown:
+            raise KeyError(f"EMA weights for unknown parameters: {sorted(unknown)[:5]}")
+        state.update(ema)
+    model.load_state_dict(state)
+    return model.eval().to(device), run_cfg, "ema" if ema else "raw"
 
 
 def _accepts(target: str, param: str) -> bool:
@@ -94,7 +114,8 @@ def run_inference(cfg: dict) -> dict:
         raise ValueError(f"inference.task must be one of {TASKS}, got {task!r}")
 
     device = resolve_device(icfg.get("device", "auto"))
-    model, run_cfg = load_model(icfg["checkpoint"], icfg.get("model_config"), device)
+    model, run_cfg, weights = load_model(icfg["checkpoint"], icfg.get("model_config"), device,
+                                         use_ema=icfg.get("use_ema", True))
     value_range = icfg.get("value_range") or run_cfg.get("value_range") or [-1.0, 1.0]
 
     input_cfg = cfg["input"]
@@ -118,7 +139,7 @@ def run_inference(cfg: dict) -> dict:
     runner = {"reconstruct": _reconstruct, "encode": _encode, "decode": _decode}[task]
     with torch.no_grad(), _autocast(device, icfg.get("precision")):
         summary = runner(model, loader, names, out_dir, icfg, value_range, device)
-    summary.update({"task": task, "checkpoint": icfg["checkpoint"], "output_dir": out_dir,
+    summary.update({"task": task, "checkpoint": icfg["checkpoint"], "weights": weights, "output_dir": out_dir,
                     "device": str(device)})
     return summary
 

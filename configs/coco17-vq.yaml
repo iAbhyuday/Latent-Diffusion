@@ -47,14 +47,17 @@ data:
   params:
     batch_size: 32
     val_batch_size: 32
-    num_workers: 4
+    num_workers: 8
+    persistent_workers: true     # keep workers alive between epochs
     train:
       target: latent_diffusion.data.ImageFolder
       params:
         root: ${data_root}/coco17/train2017
         transform:
-          - target: torchvision.transforms.Resize
-            params: {size: ["${resolution}", "${resolution}"]}
+          - target: torchvision.transforms.Resize        # short side -> resolution (keeps aspect ratio)
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.RandomCrop
+            params: {size: "${resolution}"}
           - target: torchvision.transforms.RandomHorizontalFlip
             params: {p: 0.5}
           - target: torchvision.transforms.ToTensor
@@ -64,14 +67,16 @@ data:
         root: ${data_root}/coco17/val2017
         transform:
           - target: torchvision.transforms.Resize
-            params: {size: ["${resolution}", "${resolution}"]}
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.CenterCrop
+            params: {size: "${resolution}"}
           - target: torchvision.transforms.ToTensor
 
 trainer:
   accelerator: auto
   devices: 1
   max_epochs: 25
-  precision: 16-mixed
+  precision: bf16-mixed      # Ampere+; 16-mixed for older GPUs
   gradient_clip_val: 1.0
   log_every_n_steps: 10
   default_root_dir: ${output_dir}
