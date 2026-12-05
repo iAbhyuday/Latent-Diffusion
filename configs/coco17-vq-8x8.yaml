@@ -1,0 +1,25 @@
+# Earlier VQ-VAE experiment (formerly configs/coco17.yaml): 3-channel codes,
+# larger batch and LR. Only the differences from coco17-vq.yaml are listed.
+base: coco17-vq.yaml
+name: Coco17-8x8-lr-sched
+
+model:
+  params:
+    encoder:
+      params: {out_channels: 3}
+    decoder:
+      params: {in_channels: 3, num_resblocks: 2}
+    quantizer:
+      params: {embed_dim: 3}
+    perceptual_loss:
+      params: {scale: 0.001}
+    optimizer:
+      params: {lr: 3e-4}
+    scheduler:
+      params: {warmup: 0}       # the original config had no warmup
+    # max_epochs was never set in the original; 25 is inherited from the base
+
+data:
+  params:
+    batch_size: 64
+    val_batch_size: 64

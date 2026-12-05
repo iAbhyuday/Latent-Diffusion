@@ -1,0 +1,106 @@
+# VQ-VAE (EMA codebook) on CIFAR-10 (formerly configs/cifar10.yaml).
+#   python main.py fit -c configs/cifar10-vq.yaml
+name: CIFAR10-vq
+data_root: ${env:DATA_ROOT,./data}
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+resolution: 32
+value_range: [0.0, 1.0]
+
+model:
+  target: latent_diffusion.models.VQVAE
+  params:
+    encoder:
+      target: latent_diffusion.modules.Encoder
+      params:
+        resolution: ${resolution}
+        in_channels: 3
+        out_channels: 3
+        num_resblocks: 3
+        ch_factor: 64
+        ch_mult: [1, 2, 4]
+        attn_resolutions: []
+    decoder:
+      target: latent_diffusion.modules.Decoder
+      params:
+        resolution: ${resolution}
+        in_channels: 3
+        out_channels: 3
+        num_resblocks: 3
+        attn_resolutions: []
+        ch: 64
+        ch_mult: [1, 4, 4]
+    quantizer:
+      target: latent_diffusion.modules.quantizer.EMAQuantizer
+      params: {codebook_size: 2048, embed_dim: 3, commit_cost: 0.5}
+    perceptual_loss:
+      target: latent_diffusion.modules.PerceptualLoss
+      params: {layers: [1, 6, 11, 20, 29], normalized: true, scale: 0.01}
+    optimizer:
+      target: torch.optim.AdamW
+      params: {lr: 2e-4, weight_decay: 0.01}
+    scheduler:
+      target: latent_diffusion.lr_schedulers.warmup_cosine
+      params: {warmup: 0, min_lr: 1e-7}
+
+data:
+  target: latent_diffusion.data.DataModule
+  params:
+    batch_size: 128
+    val_batch_size: 64
+    num_workers: 4
+    train:
+      target: torchvision.datasets.CIFAR10
+      params:
+        root: ${data_root}
+        train: true
+        download: true
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.ToTensor
+    validation:
+      target: torchvision.datasets.CIFAR10
+      params:
+        root: ${data_root}
+        train: false
+        download: true
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.ToTensor
+
+trainer:
+  accelerator: auto
+  devices: 1
+  max_epochs: 100
+  precision: 32
+  gradient_clip_val: 1.0
+  log_every_n_steps: 10
+  default_root_dir: ${output_dir}
+
+callbacks:
+  reconstructions:
+    target: latent_diffusion.callbacks.ImageReconstruction
+    params: {num_images: 8, value_range: "${value_range}"}
+  checkpoint:                 # best model by validation loss
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      monitor: val_loss
+      mode: min
+      save_top_k: 1
+      filename: "best-{epoch:02d}"
+  last_checkpoint:            # rolling last.ckpt for --resume
+    # Separate unmonitored callback on purpose: with save_last=True on the
+    # monitored one, Lightning only refreshes last.ckpt when val_loss improves.
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      filename: last
+      every_n_train_steps: null   # e.g. 2000: also save mid-epoch (preemptible instances)
+
+logger:
+  target: pytorch_lightning.loggers.TensorBoardLogger
+  params:
+    save_dir: ${output_dir}
+    name: tensorboard

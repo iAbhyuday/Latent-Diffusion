@@ -1,65 +1,128 @@
-trainer:
-  name: "CIFAR10"
-  train_batch_size: 128
-  val_batch_size: 64
-  max_epochs: 100
-  tensorboard_log_dir: "./logs"
-  lr: 2e-4
-  device: "auto"
-  load_ckpt: False
-  checkpoint_dir: "./models/"
-  min_lr: 1e-7
-  disc_lr: 2e-4
-  warmup: False
-  warmup_steps: 0.1
+# KL-VAE + PatchGAN on CIFAR-10 (32px -> 8x8x32 latents).
+#   python main.py fit -c configs/cifar10-kl.yaml
+name: CIFAR10
+data_root: ${env:DATA_ROOT,./data}
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+resolution: 32
+value_range: [-1.0, 1.0]
 
-  # Discriminator config
-  disc_start: 3000
-  disc_weight: 0.5
-  adversarial_weight: 0.1
-  use_adaptive_weight: False
-  grad_acc_steps: 1
-  
-  # Optimizer config
-  weight_decay: 0.01
-  gradient_clip_val: 1.0
-  d_weight_max: 50.0
-  
-encoder:
-  resolution: 32
-  in_channels: 3
-  out_channels: 32
-  num_resblocks: 3
-  ch_factor: 64
-  ch_mult: [1, 2, 4]
-
-
-quantizer:
-  type: "kl"
+model:
+  target: latent_diffusion.models.VAE
   params:
-    in_channels: 32
+    encoder:
+      target: latent_diffusion.modules.Encoder
+      params:
+        resolution: ${resolution}
+        in_channels: 3
+        out_channels: 32
+        num_resblocks: 3
+        ch_factor: 64
+        ch_mult: [1, 2, 4]
+        attn_resolutions: []
+    decoder:
+      target: latent_diffusion.modules.Decoder
+      params:
+        resolution: ${resolution}
+        in_channels: 32
+        out_channels: 3
+        num_resblocks: 3
+        attn_resolutions: []
+        ch: 64
+        ch_mult: [1, 4, 4]
+    bottleneck_channels: 32
     embed_dim: 32
-    beta: 1e-4
-    reduce_mean: True
+    discriminator:
+      target: latent_diffusion.modules.NLayerDiscriminator
+      params: {input_nc: 3, ndf: 64, n_layers: 3}
+    perceptual_loss:
+      target: lpips.LPIPS
+      params: {net: vgg}
+    kl_weight: 1e-4
+    perceptual_weight: 1e-4
+    optimizer:
+      target: torch.optim.Adam
+      params: {lr: 2e-4, weight_decay: 0.01}
+    disc_optimizer:
+      target: torch.optim.Adam
+      params: {lr: 2e-4, weight_decay: 0.01}
+    scheduler:
+      target: latent_diffusion.lr_schedulers.warmup_cosine
+      params: {warmup: 0, min_lr: 1e-7}
+    disc_start: 3000
+    disc_weight: 0.5
+    adversarial_weight: 0.1
+    use_adaptive_weight: false
+    d_weight_max: 50.0
+    grad_acc_steps: 1
+    gradient_clip_val: 1.0
 
-decoder:
-  resolution: 32
-  in_channels: 32
-  out_channels: 3
-  num_resblocks: 3
-  attn_resolutions: []
-  ch: 64
-  ch_mult: [1, 4, 4]
+data:
+  target: latent_diffusion.data.DataModule
+  params:
+    batch_size: 128
+    val_batch_size: 64
+    num_workers: 4
+    train:
+      target: torchvision.datasets.CIFAR10
+      params:
+        root: ${data_root}
+        train: true
+        download: true
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.ToTensor
+          - target: torchvision.transforms.Normalize   # [0, 1] -> [-1, 1]
+            params: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
+    validation:
+      target: torchvision.datasets.CIFAR10
+      params:
+        root: ${data_root}
+        train: false
+        download: true
+        transform:
+          - target: torchvision.transforms.Resize
+            params: {size: "${resolution}"}
+          - target: torchvision.transforms.ToTensor
+          - target: torchvision.transforms.Normalize
+            params: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
 
+trainer:
+  accelerator: auto
+  devices: 1
+  max_epochs: 100
+  precision: 16-mixed
+  log_every_n_steps: 10
+  default_root_dir: ${output_dir}
 
-perceptual_loss:
-  layers: [1,6,11,20,29]
-  normalized: True
-  scale: 0.0001
-  device: "cuda:0"
+callbacks:
+  ema:
+    target: latent_diffusion.callbacks.EMA
+    params: {decay: 0.9999}
+  reconstructions:
+    target: latent_diffusion.callbacks.ImageReconstruction
+    params: {num_images: 16, value_range: "${value_range}"}
+  checkpoint:                 # best model by validation loss
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      monitor: val_loss
+      mode: min
+      save_top_k: 1
+      filename: "best-{epoch:02d}"
+  last_checkpoint:            # rolling last.ckpt for --resume
+    # Separate unmonitored callback on purpose: with save_last=True on the
+    # monitored one, Lightning only refreshes last.ckpt when val_loss improves.
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      filename: last
+      every_n_train_steps: null   # e.g. 2000: also save mid-epoch (preemptible instances)
 
-disc_config:
-  input_nc: 3
-  ndf: 64
-  n_layers: 3
-
+logger:
+  target: pytorch_lightning.loggers.WandbLogger
+  params:
+    project: ${name}-LPIPS
+    name: ${name}
+    save_dir: ${output_dir}
+    log_model: false

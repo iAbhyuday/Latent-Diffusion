@@ -1,0 +1,16 @@
+# Latent shards (from the encode task, or a diffusion sampler) -> images.
+#   python main.py infer -c configs/inference/decode.yaml \
+#       --set inference.checkpoint=runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+inference:
+  task: decode
+  checkpoint: ./runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+  output_dir: ./outputs/decoded
+  device: auto
+  precision: 32
+  batch_size: 64
+  num_workers: 0
+
+input:
+  target: latent_diffusion.data.LatentShards
+  params:
+    root: ./outputs/latents

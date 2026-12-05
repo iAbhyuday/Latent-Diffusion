@@ -1,0 +1,41 @@
+# Seconds-long KL-VAE run on random images: checks the whole pipeline
+# (config -> model -> data -> trainer -> checkpoint) without downloads.
+#   python main.py fit -c configs/debug/tiny-vae.yaml
+# Reuses cifar10-kl.yaml's structure with a tiny network and fake data.
+base: ../cifar10-kl.yaml
+name: debug-tiny-vae
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+
+model:
+  params:
+    encoder:
+      params: {num_resblocks: 1, ch_factor: 32, ch_mult: [1, 2], out_channels: 16, attn_resolutions: [16]}
+    decoder:
+      params: {num_resblocks: 1, ch: 32, ch_mult: [1, 2], in_channels: 4, attn_resolutions: [16]}
+    bottleneck_channels: 8
+    embed_dim: 4
+    discriminator:
+      params: {ndf: 16, n_layers: 2}
+    disc_start: 1              # exercise the adversarial branch immediately
+
+data:
+  params:
+    batch_size: 4
+    val_batch_size: 4
+    num_workers: 0
+    pin_memory: false
+    train:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 16, resolution: "${resolution}", value_range: "${value_range}"}
+    validation:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 8, resolution: "${resolution}", value_range: "${value_range}", seed: 1}
+
+trainer:
+  accelerator: cpu
+  max_epochs: 2
+  precision: 32
+  num_sanity_val_steps: 0
+  enable_model_summary: false
+
+logger: false

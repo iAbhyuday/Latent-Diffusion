@@ -1,0 +1,37 @@
+# Seconds-long VQ-VAE run on random images (pipeline smoke test).
+#   python main.py fit -c configs/debug/tiny-vq.yaml
+base: ../cifar10-vq.yaml
+name: debug-tiny-vq
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+
+model:
+  params:
+    encoder:
+      params: {num_resblocks: 1, ch_factor: 32, ch_mult: [1, 2], out_channels: 4}
+    decoder:
+      params: {num_resblocks: 1, ch: 32, ch_mult: [1, 2], in_channels: 4}
+    quantizer:
+      params: {codebook_size: 64, embed_dim: 4}
+    perceptual_loss:
+      params: {layers: [1, 6]}
+
+data:
+  params:
+    batch_size: 4
+    val_batch_size: 4
+    num_workers: 0
+    pin_memory: false
+    train:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 16, resolution: "${resolution}", value_range: "${value_range}"}
+    validation:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 8, resolution: "${resolution}", value_range: "${value_range}", seed: 1}
+
+trainer:
+  accelerator: cpu
+  max_epochs: 2
+  num_sanity_val_steps: 0
+  enable_model_summary: false
+
+logger: false

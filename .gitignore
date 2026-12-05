@@ -12,3 +12,5 @@ wandb/
 /models-*/
 /logs/
 /lightning_logs/
+/runs/
+/outputs/
