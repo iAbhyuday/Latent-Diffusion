@@ -31,10 +31,13 @@ class AttnBlock(nn.Module):
         b, c, h, w = x.shape
         # pre-norm
         h_ = self.norm(x)
-        q, k, v = self.qkv(h_).reshape(b, h*w, -1).chunk(3, -1)
+        # (b, 3c, h, w) -> (b, h*w, 3c): one token per pixel
+        qkv = rearrange(self.qkv(h_), "b c h w -> b (h w) c")
+        q, k, v = qkv.chunk(3, -1)
         scale = c**-0.5
         attn_score = softmax((q@k.permute((0, 2, 1)))*scale, dim=-1)
-        attn = (attn_score@v).reshape(b, c, h, w)
+        # (b, h*w, c) -> (b, c, h, w)
+        attn = rearrange(attn_score@v, "b (h w) c -> b c h w", h=h, w=w)
         attn = self.proj_out(attn)
         return attn_score, x + attn
 

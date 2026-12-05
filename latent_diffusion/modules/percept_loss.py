@@ -33,9 +33,9 @@ class PerceptualLoss(nn.Module):
             self.layers.append(self.vgg.features[last_layer: i].eval())
             last_layer = i
         self.register_buffer(
-            "mean", pt.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+            "mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer(
-            "std", pt.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+            "std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
     def forward(
             self,
@@ -55,18 +55,19 @@ class PerceptualLoss(nn.Module):
         """
         assert input_image.shape == target.shape
         assert input_image.shape[2] >= 32
-        loss = pt.tensor(0.0, device=input_image.device, requires_grad=True)
-
+        loss = torch.zeros((), device=input_image.device)
 
         input_image = (input_image - self.mean) / self.std
         target = (target - self.mean) / self.std
-        
+
+        # VGG weights are frozen (requires_grad=False), but the forward pass
+        # must stay differentiable w.r.t. input_image so the loss trains the
+        # model. Only the target branch is detached.
         x = input_image
-        y = target
-        for _, layer in enumerate(self.layers):
-            with pt.no_grad():
-                inp = pt.concat((x, y), dim=0)
-                inp = layer(inp)
+        y = target.detach()
+        for layer in self.layers:
+            inp = layer(torch.cat((x, y), dim=0))
             x, y = inp.chunk(2)
+            y = y.detach()
             loss = loss + mse_loss(x, y)
         return self.scale * loss
