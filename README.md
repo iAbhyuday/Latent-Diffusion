@@ -59,10 +59,18 @@ python main.py fit -c configs/debug/tiny-vq.yaml
 
 ### Anatomy of a training config
 
+Settings every run shares live in `configs/_base/runtime.yaml`:
+- **Paths:** `data_root`, and `output_dir = runs/<name>`.
+- **Trainer defaults:** accelerator, devices, logging interval.
+- **Callbacks:** best and rolling-last checkpoints, LR monitor, gradient
+  histograms, reconstruction images, Hub upload.
+- **Logger:** the W&B setup.
+
+An experiment config inherits it with `base:` and lists only what is its own:
+
 ```yaml
-name: Coco17-16x16x8-kl
-data_root: ${env:DATA_ROOT,./data}          # env var with a default
-output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+base: _base/runtime.yaml                    # shared runtime settings
+name: Coco17-16x16x8-kl                     # run name: output dir, W&B run, checkpoints
 resolution: 128                             # referenced below as ${resolution}
 value_range: [-1.0, 1.0]                    # range images are normalized to
 
@@ -80,15 +88,21 @@ data:                                       # any LightningDataModule
     train:
       target: latent_diffusion.data.ImageFolder
       params:
-        root: ${data_root}/coco17/train2017
+        root: ${data_root}/coco17/train2017  # data_root comes from the base
         transform:                          # list of transforms, composed in order
-          - {target: torchvision.transforms.Resize, params: {size: ["${resolution}", "${resolution}"]}}
+          - {target: torchvision.transforms.Resize, params: {size: "${resolution}"}}
           - {target: torchvision.transforms.ToTensor}
-trainer: {max_epochs: 70, precision: 16-mixed, devices: 1}   # pytorch_lightning.Trainer kwargs
-callbacks:                                  # name -> component; --set callbacks.ema=null drops one
-  ema: {target: latent_diffusion.callbacks.EMA, params: {decay: 0.9999}}
-logger: {target: pytorch_lightning.loggers.WandbLogger, params: {project: ...}}   # or false
+trainer: {max_epochs: 70, precision: bf16-mixed}   # merged with the base's trainer defaults
+callbacks:                                  # merged with the base's callbacks
+  ema: {target: latent_diffusion.callbacks.EMA, params: {decay: 0.9999}}   # adds one
+  checkpoint: {params: {monitor: val_rec}}  # changes one value of an inherited one
+logger: {params: {tags: [coco17, kl-vae]}}  # the base's W&B logger, with this run's tags
 ```
+
+To change something for every run (the W&B project, checkpoint or Hub
+behaviour), edit the base file. To change it for one run, override it in that
+config or with `--set`. `python main.py print-config -c <config>` shows the
+fully merged result.
 
 Other optional top-level keys: `seed`, `float32_matmul_precision`, `resume`
 (same as `--resume`), `init_from` (load weights only and start a fresh run).

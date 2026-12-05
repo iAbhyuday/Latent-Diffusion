@@ -4,7 +4,6 @@
 # Reuses cifar10-kl.yaml's structure with a tiny network and fake data.
 base: ../cifar10-kl.yaml
 name: debug-tiny-vae
-output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
 
 model:
   params:

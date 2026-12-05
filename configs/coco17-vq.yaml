@@ -1,8 +1,7 @@
 # VQ-VAE (EMA codebook) on COCO-17 at 128px -> 16x16x8 codes.
 #   python main.py fit -c configs/coco17-vq.yaml
+base: _base/runtime.yaml   # paths, trainer defaults, checkpoints, W&B, Hub
 name: Coco17-16x16x8-lr-sched
-data_root: ${env:DATA_ROOT,./data}
-output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
 resolution: 128
 value_range: [0.0, 1.0]    # VQ-VAE works on [0, 1] images (no Normalize)
 
@@ -73,57 +72,9 @@ data:
           - target: torchvision.transforms.ToTensor
 
 trainer:
-  accelerator: auto
-  devices: 1
   max_epochs: 25
   precision: bf16-mixed      # Ampere+; 16-mixed for older GPUs
-  gradient_clip_val: 1.0
-  log_every_n_steps: 10
-  default_root_dir: ${output_dir}
+  gradient_clip_val: 1.0     # VQ-VAE uses automatic optimization: clip on the trainer
 
-callbacks:
-  reconstructions:
-    target: latent_diffusion.callbacks.ImageReconstruction
-    params: {num_images: 8, value_range: "${value_range}"}
-  checkpoint:                 # best model by validation loss
-    target: pytorch_lightning.callbacks.ModelCheckpoint
-    params:
-      dirpath: ${output_dir}/checkpoints
-      monitor: val_loss
-      mode: min
-      save_top_k: 1
-      filename: "best-{epoch:02d}"
-  last_checkpoint:            # rolling last.ckpt for --resume
-    # Separate unmonitored callback on purpose: with save_last=True on the
-    # monitored one, Lightning only refreshes last.ckpt when val_loss improves.
-    target: pytorch_lightning.callbacks.ModelCheckpoint
-    params:
-      dirpath: ${output_dir}/checkpoints
-      filename: last
-      every_n_train_steps: null   # e.g. 2000: also save mid-epoch (preemptible instances)
-  lr_monitor:
-    target: pytorch_lightning.callbacks.LearningRateMonitor
-    params: {logging_interval: step}
-  wandb_watch:                # gradient histograms (no-op unless the logger is W&B)
-    target: latent_diffusion.callbacks.WandbWatch
-    params: {log: gradients, log_freq: 1000}
-  hub:                        # mirror checkpoints to the Hugging Face Hub
-    # Off until a repo is given: export HF_REPO_ID=<user>/<repo> (and HF_TOKEN),
-    # or --set callbacks.hub.params.repo_id=<user>/<repo>
-    target: latent_diffusion.callbacks.HubCheckpointUpload
-    params:
-      repo_id: ${env:HF_REPO_ID,null}
-      dirpath: ${output_dir}/checkpoints
-      patterns: [last.ckpt, "best-*.ckpt"]
-      every_n_epochs: 1
-      private: true
-
-logger:                       # W&B: needs WANDB_API_KEY or `wandb login`; WANDB_MODE=offline logs locally
-  target: pytorch_lightning.loggers.WandbLogger
-  params:
-    project: ${env:WANDB_PROJECT,latent-diffusion}
-    entity: ${env:WANDB_ENTITY,null}
-    name: ${name}
-    tags: [coco17, vq-vae]
-    save_dir: ${output_dir}
-    log_model: false          # checkpoints go to the Hugging Face Hub instead (callbacks.hub)
+logger:
+  params: {tags: [coco17, vq-vae]}
