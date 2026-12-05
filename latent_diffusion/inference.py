@@ -6,13 +6,18 @@ Tasks (``inference.task``):
 * ``encode``: images -> latent shards ``latents_00000.pt`` (``{"latents",
   "names"}``) + ``meta.json`` with latent shape and statistics.
 * ``decode``: latent shards -> images (PNG).
+* ``sample``: a diffusion checkpoint (``LatentDiffusion``) -> generated
+  images (PNG), optionally also their latents as shards.
 
 The model is rebuilt from the run config that ``main.py fit`` stores in every
 checkpoint, so a checkpoint path is all inference needs. For checkpoints
 without one, point ``inference.model_config`` at the training YAML.
-Models must expose ``encode_latents(x, **kwargs)`` and ``decode_latents(z)``.
+Autoencoders must expose ``encode_latents(x, **kwargs)`` and
+``decode_latents(z)``; diffusion models ``sample(num, generator, steps, eta)``,
+``decode(latents)`` and ``to_unit(images)``.
 """
 import contextlib
+import hashlib
 import inspect
 import json
 import math
@@ -23,10 +28,10 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
 from latent_diffusion.config import get_obj_from_str, instantiate_from_config, load_config
-from latent_diffusion.data import build_dataset
+from latent_diffusion.data import FLIP_SUFFIX, build_dataset
 from latent_diffusion.hub import resolve_checkpoint
 
-TASKS = ("reconstruct", "encode", "decode")
+TASKS = ("reconstruct", "encode", "decode", "sample")
 
 
 def resolve_device(name: str = "auto") -> torch.device:
@@ -45,6 +50,19 @@ def _autocast(device: torch.device, precision):
     if dtype is None:
         return contextlib.nullcontext()
     return torch.autocast(device_type=device.type, dtype=dtype)
+
+
+def checkpoint_sha256(checkpoint: str) -> str:
+    """Content hash of a checkpoint file (local path or hf://...).
+
+    ``encode`` records it in ``meta.json`` so a diffusion model can check that
+    its latents came from the autoencoder it decodes with.
+    """
+    digest = hashlib.sha256()
+    with open(resolve_checkpoint(checkpoint), "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def ema_weights(ckpt: dict):
@@ -116,39 +134,64 @@ def run_inference(cfg: dict) -> dict:
     device = resolve_device(icfg.get("device", "auto"))
     model, run_cfg, weights = load_model(icfg["checkpoint"], icfg.get("model_config"), device,
                                          use_ema=icfg.get("use_ema", True))
-    value_range = icfg.get("value_range") or run_cfg.get("value_range") or [-1.0, 1.0]
-
-    input_cfg = cfg["input"]
-    params = dict(input_cfg.get("params") or {})
-    if task != "decode" and "transform" not in params and _accepts(input_cfg["target"], "transform"):
-        default = _default_transform(run_cfg)
-        if default is not None:
-            params["transform"] = default
-    dataset = build_dataset({"target": input_cfg["target"], "params": params})
-    loader = DataLoader(
-        dataset,
-        batch_size=icfg.get("batch_size", 16),
-        shuffle=False,
-        num_workers=icfg.get("num_workers", 0),
-        pin_memory=device.type == "cuda",
-    )
-    names = getattr(dataset, "names", None)
     out_dir = icfg["output_dir"]
     os.makedirs(out_dir, exist_ok=True)
 
-    runner = {"reconstruct": _reconstruct, "encode": _encode, "decode": _decode}[task]
-    with torch.no_grad(), _autocast(device, icfg.get("precision")):
-        summary = runner(model, loader, names, out_dir, icfg, value_range, device)
+    if task == "sample":  # generates from noise: no input dataset
+        with torch.no_grad(), _autocast(device, icfg.get("precision")):
+            summary = _sample(model, out_dir, icfg, device)
+    else:
+        value_range = icfg.get("value_range") or run_cfg.get("value_range") or [-1.0, 1.0]
+        input_cfg = cfg["input"]
+        params = dict(input_cfg.get("params") or {})
+        if task != "decode" and "transform" not in params and _accepts(input_cfg["target"], "transform"):
+            default = _default_transform(run_cfg)
+            if default is not None:
+                params["transform"] = default
+        dataset = build_dataset({"target": input_cfg["target"], "params": params})
+        loader = DataLoader(
+            dataset,
+            batch_size=icfg.get("batch_size", 16),
+            shuffle=False,
+            num_workers=icfg.get("num_workers", 0),
+            pin_memory=device.type == "cuda",
+        )
+        names = getattr(dataset, "names", None)
+        runner = {"reconstruct": _reconstruct, "encode": _encode, "decode": _decode}[task]
+        with torch.no_grad(), _autocast(device, icfg.get("precision")):
+            summary = runner(model, loader, names, out_dir, icfg, value_range, device,
+                             model_target=run_cfg["model"]["target"])
     summary.update({"task": task, "checkpoint": icfg["checkpoint"], "weights": weights, "output_dir": out_dir,
                     "device": str(device)})
     return summary
+
+
+class _ShardWriter:
+    """Writes latents in shards of ``shard_size`` (``latents_00000.pt`` ...)."""
+
+    def __init__(self, out_dir: str, shard_size: int, dtype: torch.dtype):
+        self.out_dir, self.shard_size, self.dtype = out_dir, int(shard_size), dtype
+        self.latents, self.names, self.num_shards = [], [], 0
+
+    def add(self, latents: torch.Tensor, names):
+        self.latents.append(latents.to(self.dtype))
+        self.names.extend(names)
+        if sum(len(b) for b in self.latents) >= self.shard_size:
+            self.flush()
+
+    def flush(self):
+        if not self.latents:
+            return
+        torch.save({"latents": torch.cat(self.latents), "names": self.names},
+                   os.path.join(self.out_dir, f"latents_{self.num_shards:05d}.pt"))
+        self.latents, self.names, self.num_shards = [], [], self.num_shards + 1
 
 
 def _name(names, index):
     return names[index] if names is not None else f"{index:06d}"
 
 
-def _reconstruct(model, loader, names, out_dir, icfg, value_range, device):
+def _reconstruct(model, loader, names, out_dir, icfg, value_range, device, **_):
     encode_kwargs = icfg.get("encode_kwargs") or {}
     side_by_side = icfg.get("side_by_side", True)
     totals = {"l1": 0.0, "mse": 0.0, "psnr": 0.0}
@@ -172,32 +215,27 @@ def _reconstruct(model, loader, names, out_dir, icfg, value_range, device):
     return {"metrics": metrics}
 
 
-def _encode(model, loader, names, out_dir, icfg, value_range, device):
+def _encode(model, loader, names, out_dir, icfg, value_range, device, model_target=None):
     encode_kwargs = icfg.get("encode_kwargs") or {}
-    shard_size = int(icfg.get("shard_size", 4096))
     dtype = getattr(torch, icfg.get("latent_dtype", "float32"))
-    buf_latents, buf_names, shard_id = [], [], 0
+    writer = _ShardWriter(out_dir, icfg.get("shard_size", 4096), dtype)
     count, total, total_sq, shape = 0, 0.0, 0.0, None
 
-    def flush():
-        nonlocal buf_latents, buf_names, shard_id
-        if not buf_latents:
-            return
-        torch.save({"latents": torch.cat(buf_latents), "names": buf_names},
-                   os.path.join(out_dir, f"latents_{shard_id:05d}.pt"))
-        buf_latents, buf_names, shard_id = [], [], shard_id + 1
-
+    flip = bool(icfg.get("flip", False))
     for images, indices in loader:
-        z = model.encode_latents(images.to(device), **encode_kwargs).float().cpu()
-        shape = list(z.shape[1:])
-        total += z.sum().item()
-        total_sq += (z ** 2).sum().item()
-        count += len(z)
-        buf_latents.append(z.to(dtype))
-        buf_names.extend(_name(names, i) for i in indices.tolist())
-        if sum(len(b) for b in buf_latents) >= shard_size:
-            flush()
-    flush()
+        images = images.to(device)
+        batch_names = [_name(names, i) for i in indices.tolist()]
+        variants = [(images, batch_names)]
+        if flip:  # also store each image's horizontal mirror (flip augmentation for stage 2)
+            variants.append((images.flip(-1), [n + FLIP_SUFFIX for n in batch_names]))
+        for imgs, vnames in variants:
+            z = model.encode_latents(imgs, **encode_kwargs).float().cpu()
+            shape = list(z.shape[1:])
+            total += z.sum().item()
+            total_sq += (z ** 2).sum().item()
+            count += len(z)
+            writer.add(z, vnames)
+    writer.flush()
 
     n = max(count * math.prod(shape or [1]), 1)
     mean = total / n
@@ -206,19 +244,23 @@ def _encode(model, loader, names, out_dir, icfg, value_range, device):
         "num_latents": count,
         "latent_shape": shape,
         "latent_dtype": str(dtype).replace("torch.", ""),
-        "num_shards": shard_id,
+        "num_shards": writer.num_shards,
         "latent_mean": mean,
         "latent_std": std,
         "suggested_scale_factor": 1.0 / std if std > 0 else None,
+        "flip": flip,
         "encode_kwargs": encode_kwargs,
+        "value_range": list(value_range),
         "checkpoint": icfg["checkpoint"],
+        "checkpoint_sha256": checkpoint_sha256(icfg["checkpoint"]),
+        "model_target": model_target,
     }
     with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
     return {"meta": meta}
 
 
-def _decode(model, loader, names, out_dir, icfg, value_range, device):
+def _decode(model, loader, names, out_dir, icfg, value_range, device, **_):
     count = 0
     for latents, indices in loader:
         images = _to_unit(model.decode_latents(latents.to(device)), value_range)
@@ -226,3 +268,30 @@ def _decode(model, loader, names, out_dir, icfg, value_range, device):
             save_image(images[i].cpu(), _out_path(out_dir, _name(names, idx), ".png"))
         count += len(latents)
     return {"num_images": count}
+
+
+def _sample(model, out_dir, icfg, device):
+    """Generate images with a diffusion model; optionally keep their latents."""
+    if not hasattr(model, "sample"):
+        raise TypeError(f"task 'sample' needs a diffusion model, got {type(model).__name__}")
+    num, batch_size = int(icfg.get("num_images", 16)), int(icfg.get("batch_size", 16))
+    gen = torch.Generator().manual_seed(int(icfg.get("seed", 0)))
+    writer = None
+    if icfg.get("save_latents", False):
+        writer = _ShardWriter(out_dir, icfg.get("shard_size", 4096),
+                              getattr(torch, icfg.get("latent_dtype", "float32")))
+    done = 0
+    while done < num:
+        n = min(batch_size, num - done)
+        latents = model.sample(n, generator=gen, steps=icfg.get("steps"), eta=float(icfg.get("eta", 0.0)))
+        images = model.to_unit(model.decode(latents)).cpu()
+        names = [f"sample_{done + i:05d}" for i in range(n)]
+        for name, img in zip(names, images):
+            save_image(img, _out_path(out_dir, name, ".png"))
+        if writer is not None:
+            writer.add(latents.float().cpu(), names)
+        done += n
+    if writer is not None:
+        writer.flush()
+    return {"num_images": num, "seed": int(icfg.get("seed", 0)),
+            "steps": icfg.get("steps") or getattr(model, "num_inference_steps", None)}

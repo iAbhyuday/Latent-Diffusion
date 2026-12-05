@@ -1,0 +1,55 @@
+# Seconds-long latent diffusion run on random "latents" (8x16x16): checks the
+# stage-2 pipeline on CPU without data, a first stage or downloads.
+#   python main.py fit -c configs/debug/tiny-ldm.yaml
+base: ../_base/runtime.yaml
+name: debug-tiny-ldm
+
+model:
+  target: latent_diffusion.models.LatentDiffusion
+  params:
+    unet:
+      target: diffusers.UNet2DModel
+      params:
+        sample_size: 16
+        in_channels: 8
+        out_channels: 8
+        layers_per_block: 1
+        block_out_channels: [32, 64]
+        down_block_types: [DownBlock2D, AttnDownBlock2D]
+        up_block_types: [AttnUpBlock2D, UpBlock2D]
+        norm_num_groups: 8
+    noise_scheduler:
+      target: diffusers.DDPMScheduler
+      params: {num_train_timesteps: 1000, beta_schedule: scaled_linear, beta_start: 0.00085, beta_end: 0.012}
+    scale_factor: 1.0              # no latent_meta in a debug run
+    num_inference_steps: 5
+    optimizer:
+      target: torch.optim.AdamW
+      params: {lr: 1e-3}
+
+data:
+  target: latent_diffusion.data.DataModule
+  params:
+    batch_size: 4
+    num_workers: 0
+    pin_memory: false
+    train:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 16, channels: 8, resolution: 16}
+    validation:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 8, channels: 8, resolution: 16, seed: 1}
+
+trainer:
+  accelerator: cpu
+  max_epochs: 2
+  precision: 32
+  num_sanity_val_steps: 0
+  enable_model_summary: false
+
+callbacks:
+  reconstructions: null
+  lr_monitor: null                 # needs a logger
+  hub: null                        # never push smoke-test checkpoints
+
+logger: false

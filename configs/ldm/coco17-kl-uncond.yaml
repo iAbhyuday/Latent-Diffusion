@@ -1,0 +1,79 @@
+# Stage 2: unconditional latent diffusion on COCO-17 latents of coco17-kl
+# (128px images -> 8x16x16 latents).
+#
+# 1. Pin the stage-1 checkpoint (a fixed file or hf://<user>/<repo>@<commit>/...)
+#    and encode train and val with it (flip doubles the training set):
+#      python main.py infer -c configs/inference/encode.yaml --set inference.checkpoint=$FIRST_STAGE_CKPT inference.flip=true
+#      python main.py infer -c configs/inference/encode.yaml --set inference.checkpoint=$FIRST_STAGE_CKPT \
+#          inference.output_dir=$DATA_ROOT/latents/coco17-kl/val input.params.root=$DATA_ROOT/coco17/val2017
+# 2. Train:
+#      python main.py fit -c configs/ldm/coco17-kl-uncond.yaml
+base: ../_base/runtime.yaml   # paths, trainer defaults, checkpoints, W&B, Hub
+name: ldm-coco17-kl-uncond
+latents_dir: ${data_root}/latents/coco17-kl
+# Must be the checkpoint the latents were encoded with (checked against meta.json)
+first_stage_checkpoint: ${env:FIRST_STAGE_CKPT,./runs/Coco17-16x16x8-kl/checkpoints/last.ckpt}
+
+model:
+  target: latent_diffusion.models.LatentDiffusion
+  params:
+    unet:                          # 64.2M parameters
+      target: diffusers.UNet2DModel
+      params:
+        sample_size: 16
+        in_channels: 8
+        out_channels: 8
+        layers_per_block: 2
+        block_out_channels: [128, 256, 512]
+        down_block_types: [DownBlock2D, AttnDownBlock2D, AttnDownBlock2D]   # attention at 8x8 and 4x4
+        up_block_types: [AttnUpBlock2D, AttnUpBlock2D, UpBlock2D]
+    noise_scheduler:               # Latent / Stable Diffusion settings
+      target: diffusers.DDPMScheduler
+      params:
+        num_train_timesteps: 1000
+        beta_schedule: scaled_linear
+        beta_start: 0.00085
+        beta_end: 0.012
+        prediction_type: epsilon   # or v_prediction
+    first_stage:
+      checkpoint: ${first_stage_checkpoint}
+      use_ema: true
+    latent_meta: ${latents_dir}/train/meta.json   # scale factor + checkpoint hash
+    snr_gamma: 5.0                 # Min-SNR loss weighting; null disables
+    num_inference_steps: 50
+    optimizer:
+      target: torch.optim.AdamW
+      params: {lr: 1e-4, weight_decay: 0.01}
+    scheduler:
+      target: latent_diffusion.lr_schedulers.warmup_cosine
+      params: {warmup: 0.02, min_lr: 1e-6}
+
+data:
+  target: latent_diffusion.data.DataModule
+  params:
+    batch_size: 128
+    num_workers: 2                 # latents are held in memory; little loading work
+    persistent_workers: true
+    train:
+      target: latent_diffusion.data.LatentShards
+      params: {root: "${latents_dir}/train"}
+    validation:
+      target: latent_diffusion.data.LatentShards
+      params: {root: "${latents_dir}/val"}
+
+trainer:
+  max_epochs: 100                  # ~1,850 steps/epoch with flips (236k latents / 128)
+  precision: bf16-mixed
+  gradient_clip_val: 1.0
+
+callbacks:
+  ema:
+    target: latent_diffusion.callbacks.EMA
+    params: {decay: 0.9999}
+  samples:                         # sampled image grid in W&B (val/samples)
+    target: latent_diffusion.callbacks.SampleImages
+    params: {num_images: 16, every_n_epochs: 5, seed: 0}
+  reconstructions: null            # autoencoder-only callback
+
+logger:
+  params: {tags: [coco17, ldm, uncond]}

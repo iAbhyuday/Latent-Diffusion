@@ -1,14 +1,19 @@
 # Images -> latent shards for training a diffusion model on.
 # Writes latents_00000.pt ... ({"latents": [N, C, h, w], "names": [...]})
-# and meta.json (shape, mean/std, suggested scale factor).
+# and meta.json (shape, mean/std, suggested scale factor, and the checkpoint's
+# sha256, which the diffusion model checks against its first stage).
+# Defaults write the COCO train split where configs/ldm/* expect it:
 #   python main.py infer -c configs/inference/encode.yaml \
-#       --set inference.checkpoint=runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
+#       --set inference.checkpoint=$FIRST_STAGE_CKPT inference.flip=true
+# Validation split (no flip):
+#   python main.py infer -c configs/inference/encode.yaml --set inference.checkpoint=$FIRST_STAGE_CKPT \
+#       inference.output_dir=$DATA_ROOT/latents/coco17-kl/val input.params.root=$DATA_ROOT/coco17/val2017
 data_root: ${env:DATA_ROOT,./data}
 
 inference:
   task: encode
   checkpoint: ./runs/Coco17-16x16x8-kl/checkpoints/last.ckpt
-  output_dir: ./outputs/latents
+  output_dir: ${data_root}/latents/coco17-kl/train
   device: auto
   precision: 32
   use_ema: true              # use EMA weights if the checkpoint has them (false: raw training weights)
@@ -17,6 +22,7 @@ inference:
   shard_size: 4096           # latents per .pt file
   latent_dtype: float32      # float16 halves disk use
   encode_kwargs: {}          # KL-VAE: {sample: true} stores posterior samples instead of means
+  flip: false                # true: also store each image's horizontal mirror (<name>__flip); 2x data
 
 input:
   target: latent_diffusion.data.ImageFolder
