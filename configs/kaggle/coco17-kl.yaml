@@ -24,9 +24,7 @@ data:
         max_images: 1000
 
 trainer:
-  max_epochs: 5
-  # The discriminator is unused before disc_start, which plain DDP rejects
-  strategy: ddp_find_unused_parameters_true
+  max_epochs: 5                # plain ddp from _t4x2.yaml: the VAE keeps its discriminator out of DDP
 
 logger:
   params: {tags: [coco17, kl-vae, kaggle]}

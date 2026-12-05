@@ -172,3 +172,28 @@ def test_kl_weight_uses_pixel_normalized_convention():
     l1, lp = model._reconstruction_terms(x, model.decode(z))
     expected = model._nll(l1 + model.p_weight * lp).mean() + kl.mean() / x[0].numel()
     assert torch.allclose(val, expected, atol=1e-6)
+
+
+def test_ddp_manages_autoencoder_but_not_discriminator(tmp_path):
+    """The VAE keeps its discriminator out of DDP (synced by hand instead), so
+    plain `ddp` works without find_unused_parameters. Single process: checks the
+    wiring, not multi-GPU behaviour."""
+    pytest.importorskip("lpips")
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel
+
+    model = instantiate_from_config(tiny_vae_cfg()["model"])
+    disc = {f"discriminator.{n}" for n, _ in model.discriminator.named_parameters()}
+    disc |= {f"discriminator.{n}" for n, _ in model.discriminator.named_buffers()}
+    assert set(model._ddp_params_and_buffers_to_ignore) == disc
+
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path}/rendezvous", rank=0, world_size=1)
+    try:
+        ddp = DistributedDataParallel(model)
+        managed = {n for n, p in model.named_parameters()
+                   if p.requires_grad and n not in ddp.parameters_to_ignore}
+        assert not any(n.startswith("discriminator.") for n in managed)
+        assert {n.split(".")[0] for n in managed} == {"encoder", "kl", "decoder", "post_quant", "logvar"}
+        model._sync_discriminator_grads()          # world size 1: no-op, must not fail
+    finally:
+        dist.destroy_process_group()
