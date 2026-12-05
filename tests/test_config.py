@@ -134,3 +134,40 @@ def test_training_configs_inherit_shared_runtime(path):
     assert last["filename"] == "last" and last["dirpath"] == f"{cfg['output_dir']}/checkpoints"
     if cfg.get("logger"):
         assert cfg["logger"]["params"]["name"] == cfg["name"]
+
+
+def test_env_section_sets_missing_vars_only(monkeypatch):
+    import main
+
+    monkeypatch.setenv("LD_TEST_KEEP", "from-shell")
+    monkeypatch.delenv("LD_TEST_NEW", raising=False)
+    monkeypatch.delenv("LD_TEST_NULL", raising=False)
+    applied = main.apply_env({"env": {"LD_TEST_NEW": 1, "LD_TEST_KEEP": "from-config", "LD_TEST_NULL": None}})
+    assert applied == {"LD_TEST_NEW": "1"}
+    assert os.environ["LD_TEST_NEW"] == "1"                 # values become strings
+    assert os.environ["LD_TEST_KEEP"] == "from-shell"       # the shell wins
+    assert "LD_TEST_NULL" not in os.environ                 # null = leave unset
+    monkeypatch.delenv("LD_TEST_NEW")
+
+
+def test_trainer_strategy_can_be_an_object():
+    import main
+    from pytorch_lightning.strategies import DDPStrategy
+
+    trainer = main.build_trainer({"trainer": {
+        "accelerator": "cpu", "devices": 1, "enable_progress_bar": False,
+        "strategy": {"target": "pytorch_lightning.strategies.DDPStrategy",
+                     "params": {"process_group_backend": "gloo"}}}, "logger": False})
+    assert isinstance(trainer.strategy, DDPStrategy)
+    assert trainer.strategy.process_group_backend == "gloo"
+
+
+def test_nccl_check_script_imports_without_cuda():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("nccl_check", os.path.join(REPO, "scripts", "nccl_check.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    labels = [label for label, _ in mod.ATTEMPTS]
+    assert labels[0] == "nccl default" and labels[-1] == "gloo backend"
+    assert all(isinstance(env, dict) for _, env in mod.ATTEMPTS)
