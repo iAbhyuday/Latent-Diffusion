@@ -130,3 +130,135 @@ def test_end_to_end_encode_train_sample_decode(tmp_path, monkeypatch):
     run_inference({"inference": {"task": "decode", "checkpoint": vq_ckpt, "output_dir": str(dec), "device": "cpu"},
                    "input": {"target": "latent_diffusion.data.LatentShards", "params": {"root": str(out)}}})
     assert len([f for f in os.listdir(dec) if f.endswith(".png")]) == 3
+
+
+# ---- Part 2: caption conditioning and classifier-free guidance -------------------
+TINY_LDM_TEXT = os.path.join(REPO, "configs", "debug", "tiny-ldm-text.yaml")
+
+
+def tiny_text_ldm(**params):
+    cfg = load_config(TINY_LDM_TEXT)
+    cfg["model"]["params"].update(params)
+    return instantiate_from_config(cfg["model"])
+
+
+def test_toy_text_encoder_is_deterministic():
+    from latent_diffusion.modules import ToyTextEncoder
+
+    enc = ToyTextEncoder(embed_dim=16, max_length=6)
+    a, b = enc(["a red bus", "a cat"]), enc(["a red bus", "a cat"])
+    assert a.shape == (2, 6, 16) and torch.equal(a, b)
+    assert not torch.equal(a[0], a[1])
+    assert torch.count_nonzero(enc([""])) == 0          # the null prompt
+
+
+def test_captioned_latents_maps_names_and_flips(tmp_path):
+    from latent_diffusion.data import CaptionedLatents
+
+    names = ["000000000001", "000000000001__flip", "000000000002", "000000000099"]
+    torch.save({"latents": torch.randn(4, 4, 2, 2), "names": names}, tmp_path / "latents_00000.pt")
+    caps = tmp_path / "captions.json"
+    caps.write_text(json.dumps({"annotations": [
+        {"id": 2, "image_id": 1, "caption": "second caption of one "},
+        {"id": 1, "image_id": 1, "caption": "first caption of one"},
+        {"id": 3, "image_id": 2, "caption": "only caption of two"}]}))
+    ds = CaptionedLatents(str(tmp_path), str(caps), random_caption=False)
+    assert len(ds) == 3                                  # image 99 has no captions
+    assert [ds[i][1] for i in range(3)] == ["first caption of one", "first caption of one", "only caption of two"]
+    rand = CaptionedLatents(str(tmp_path), str(caps), random_caption=True)
+    assert {rand[0][1] for _ in range(50)} == {"first caption of one", "second caption of one"}
+
+
+def test_caption_dropout_rate():
+    torch.manual_seed(0)
+    model = tiny_text_ldm(cond_drop_prob=0.3)
+    dropped = model._drop_captions(["x"] * 10000)
+    assert abs(dropped.count("") / 10000 - 0.3) < 0.02
+    assert tiny_text_ldm(cond_drop_prob=0.0)._drop_captions(["a", "b"]) == ["a", "b"]
+
+
+def test_guided_sampling_matches_cfg_formula():
+    model = tiny_text_ldm().eval()
+    prompts = ["a red bus", "a cat on a couch"]
+    scale = 3.0
+    got = model.sample(2, generator=torch.Generator().manual_seed(0), steps=1,
+                       prompts=prompts, guidance_scale=scale)
+
+    sampler = model.make_sampler()
+    sampler.set_timesteps(1)
+    x = torch.randn((2, *model.latent_shape), generator=torch.Generator().manual_seed(0))
+    t = sampler.timesteps[0]
+    tb = torch.full((2,), int(t), dtype=torch.long)
+    out_c = model.denoise(x, tb, model.encode_text(prompts))
+    out_u = model.denoise(x, tb, model.encode_text(["", ""]))
+    expected = sampler.step(out_u + scale * (out_c - out_u), t, x).prev_sample / model.scale_factor
+    assert torch.allclose(got, expected, atol=1e-5)
+
+
+def test_prompt_handling():
+    cond = tiny_text_ldm().eval()
+    assert cond.sample(2, steps=1).shape == (2, 8, 16, 16)                   # no prompts: unconditional
+    assert cond.sample(2, steps=1, prompts="a red bus").shape[0] == 2         # one prompt, repeated
+    with pytest.raises(ValueError, match="prompts for"):
+        cond.sample(3, steps=1, prompts=["a", "b"])
+    with pytest.raises(ValueError, match="unconditional"):
+        tiny_ldm().sample(1, steps=1, prompts=["a"])
+    bad = tiny_text_ldm(conditioning={"target": "latent_diffusion.modules.ToyTextEncoder",
+                                      "params": {"embed_dim": 16}})
+    with pytest.raises(ValueError, match="cross_attention_dim"):
+        bad.encode_text(["a"])
+
+
+def test_coco_text_config_builds_cross_attention_unet():
+    cfg = load_config(os.path.join(REPO, "configs", "ldm", "coco17-kl-text.yaml"))
+    unet_cfg = cfg["model"]["params"]["unet"]
+    assert unet_cfg["target"] == "diffusers.UNet2DConditionModel"
+    unet = instantiate_from_config(unet_cfg)
+    assert unet.config.cross_attention_dim == 768
+    assert cfg["model"]["params"]["conditioning"]["target"].endswith("FrozenCLIPTextEncoder")
+    assert cfg["data"]["params"]["validation"]["params"]["random_caption"] is False
+
+
+def test_text_end_to_end_train_and_prompted_sampling(tmp_path, monkeypatch):
+    monkeypatch.setenv("OUTPUT_ROOT", str(tmp_path / "runs"))
+    main.main(["fit", "-c", TINY_VQ])                                         # first stage: 4 x 16 x 16 latents
+    vq_ckpt = str(tmp_path / "runs" / "debug-tiny-vq" / "checkpoints" / "last.ckpt")
+    main.main(["fit", "-c", TINY_LDM_TEXT, "--set",
+               "model.params.unet.params.in_channels=4", "model.params.unet.params.out_channels=4",
+               "data.params.train.params.channels=4", "data.params.validation.params.channels=4",
+               f"model.params.first_stage={{checkpoint: '{vq_ckpt}'}}",
+               "callbacks.samples={target: latent_diffusion.callbacks.SampleImages, "
+               "params: {steps: 2, prompts: [a red bus, a cat on a couch]}}"])
+    ldm_ckpt = str(tmp_path / "runs" / "debug-tiny-ldm-text" / "checkpoints" / "last.ckpt")
+    state = torch.load(ldm_ckpt, map_location="cpu", weights_only=False)
+    assert all(k.startswith("unet.") or k == "scale_factor" for k in state["state_dict"])  # no text encoder
+
+    prompts_file = tmp_path / "prompts.txt"
+    prompts_file.write_text("a red bus\n\na cat on a couch\n")
+    out = tmp_path / "samples"
+    summary = run_inference({"inference": {"task": "sample", "checkpoint": ldm_ckpt, "output_dir": str(out),
+                                           "device": "cpu", "prompts": str(prompts_file),
+                                           "images_per_prompt": 2, "batch_size": 3, "steps": 2,
+                                           "guidance_scale": 2.0}})
+    assert summary["num_images"] == 4 and summary["num_prompts"] == 2
+    mapping = json.load(open(out / "prompts.json"))
+    assert mapping == {"sample_00000": "a red bus", "sample_00001": "a red bus",
+                       "sample_00002": "a cat on a couch", "sample_00003": "a cat on a couch"}
+    assert len([f for f in os.listdir(out) if f.endswith(".png")]) == 4
+
+
+def test_frozen_clip_text_encoder_wrapper():
+    """Real transformers CLIP path, on HF's tiny random-weight test model (~640 KB).
+    Skips when it cannot be downloaded (offline)."""
+    pytest.importorskip("transformers")
+    from latent_diffusion.modules import FrozenCLIPTextEncoder
+
+    try:
+        enc = FrozenCLIPTextEncoder(version="hf-internal-testing/tiny-random-CLIPModel", max_length=16)
+    except Exception as err:  # no network / hub unavailable
+        pytest.skip(f"tiny CLIP test model unavailable: {err}")
+    out = enc(["a cat sleeping on a couch", ""])
+    assert out.shape == (2, 16, enc.embed_dim)
+    assert not any(p.requires_grad for p in enc.parameters())
+    assert torch.equal(out, enc(["a cat sleeping on a couch", ""]))
+    assert enc(["word " * 100]).shape == (1, 16, enc.embed_dim)          # truncated to max_length

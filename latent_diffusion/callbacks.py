@@ -138,18 +138,24 @@ class SampleImages(pl.Callback):
     Needs the model's ``first_stage`` to decode; does nothing without it.
 
     Args:
-        num_images: images per grid.
+        num_images: images per grid (ignored when ``prompts`` is given).
         every_n_epochs: sample every N validation epochs.
         seed: noise seed.
         steps: sampling steps (default: the model's ``num_inference_steps``).
+        prompts: fixed prompts for a text-conditioned model, one image each,
+            so every grid compares the same prompts.
+        guidance_scale: classifier-free guidance scale (default: the model's).
     """
 
-    def __init__(self, num_images: int = 16, every_n_epochs: int = 1, seed: int = 0, steps: int = None):
+    def __init__(self, num_images: int = 16, every_n_epochs: int = 1, seed: int = 0, steps: int = None,
+                 prompts: list = None, guidance_scale: float = None):
         super().__init__()
         self.num_images = num_images
         self.every_n_epochs = max(int(every_n_epochs), 1)
         self.seed = seed
         self.steps = steps
+        self.prompts = list(prompts) if prompts else None
+        self.guidance_scale = guidance_scale
 
     @torch.no_grad()
     def on_validation_epoch_end(self, trainer, pl_module):
@@ -158,12 +164,17 @@ class SampleImages(pl.Callback):
         if not trainer.is_global_zero or getattr(pl_module, "first_stage", None) is None:
             return
         gen = torch.Generator().manual_seed(self.seed)
-        latents = pl_module.sample(self.num_images, generator=gen, steps=self.steps)
+        kwargs = {}
+        if self.prompts and getattr(pl_module, "conditional", False):
+            kwargs = {"prompts": self.prompts, "guidance_scale": self.guidance_scale}
+        num = len(self.prompts) if kwargs else self.num_images
+        latents = pl_module.sample(num, generator=gen, steps=self.steps, **kwargs)
         images = pl_module.to_unit(pl_module.decode(latents)).cpu()
 
         logger = trainer.logger
         if isinstance(logger, WandbLogger):
-            logger.log_image(key="val/samples", images=list(images), step=trainer.global_step)
+            logger.log_image(key="val/samples", images=list(images), step=trainer.global_step,
+                             **({"caption": self.prompts} if kwargs else {}))
         elif isinstance(logger, TensorBoardLogger):
             logger.experiment.add_images("Validation/Samples", images, trainer.global_step)
 
