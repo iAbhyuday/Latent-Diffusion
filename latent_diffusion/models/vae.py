@@ -1,6 +1,8 @@
+import contextlib
 import math
 
 import torch
+import torch.distributed as dist
 from torch import nn
 import pytorch_lightning as pl
 from latent_diffusion.config import call_with_supported_kwargs, instantiate_from_config
@@ -155,6 +157,16 @@ class VAE(pl.LightningModule):
         self.post_quant = nn.Conv2d(embed_dim, self.decoder.in_channels, kernel_size=1)
 
         self.discriminator = instantiate_from_config(discriminator)
+        # Multi-GPU (DDP): keep the discriminator out of DDP's gradient
+        # bookkeeping. DDP then only manages the autoencoder, whose parameters
+        # are all used every step, so plain `ddp` works (no
+        # find_unused_parameters for the idle discriminator before disc_start),
+        # and the discriminator's own backward pass does not re-enter DDP.
+        # Its weights and gradients are synced by hand instead (see
+        # on_fit_start and _sync_discriminator_grads).
+        self._ddp_params_and_buffers_to_ignore = [
+            f"discriminator.{name}" for name, _ in self.discriminator.named_parameters()
+        ] + [f"discriminator.{name}" for name, _ in self.discriminator.named_buffers()]
 
         # Learnable log-variance for uncertainty weighting
         self.logvar = nn.Parameter(torch.ones(size=()) * logvar_init)
@@ -221,6 +233,40 @@ class VAE(pl.LightningModule):
             return max(epochs * math.ceil((batches // epochs) / self.grad_acc_steps), 1)
         return max(math.ceil(batches / self.grad_acc_steps), 1)
 
+    # ---- multi-GPU -----------------------------------------------------------
+    @staticmethod
+    def _world_size() -> int:
+        return dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+
+    def on_fit_start(self):
+        """Start every GPU from the same discriminator (DDP broadcasts only the
+        parameters it manages, and the discriminator is excluded)."""
+        if self._world_size() > 1:
+            for tensor in list(self.discriminator.parameters()) + list(self.discriminator.buffers()):
+                dist.broadcast(tensor.data, src=0)
+
+    def _sync_discriminator_grads(self):
+        """Average discriminator gradients over GPUs, as DDP would.
+
+        Runs before the optimizer step, i.e. before AMP unscales, so every GPU
+        sees the same gradients and makes the same skip-on-overflow decision.
+        """
+        world = self._world_size()
+        if world == 1:
+            return
+        for p in self.discriminator.parameters():
+            if p.grad is not None:
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                p.grad.div_(world)
+
+    def _grad_sync(self, step_now: bool):
+        """Skip DDP's gradient all-reduce on accumulation micro-batches that do
+        not step; gradients are synced once, on the micro-batch that steps."""
+        strategy = self.trainer.strategy
+        if step_now or self._world_size() == 1 or not hasattr(strategy, "block_backward_sync"):
+            return contextlib.nullcontext()
+        return strategy.block_backward_sync()
+
     def on_before_optimizer_step(self, optimizer):
         """Clip gradients of the optimizer about to step.
 
@@ -267,7 +313,8 @@ class VAE(pl.LightningModule):
             self.log("g_loss", g_loss.detach(), on_step=True, on_epoch=True, prog_bar=True)
             self.log("d_weight", d_weight, on_step=True, on_epoch=False, logger=True)
 
-        self.manual_backward(total_loss / group)
+        with self._grad_sync(step_now):
+            self.manual_backward(total_loss / group)
         if step_now:
             # Gradient clipping happens in on_before_optimizer_step
             g_opt.step()
@@ -284,6 +331,7 @@ class VAE(pl.LightningModule):
             d_loss = gan_loss_hinge_dis(dis_fake, dis_real)
             self.manual_backward(d_loss / group)
             if step_now:
+                self._sync_discriminator_grads()
                 d_opt.step()
                 if d_sched is not None:
                     d_sched.step()
