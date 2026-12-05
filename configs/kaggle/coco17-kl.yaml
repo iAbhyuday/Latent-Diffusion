@@ -26,5 +26,12 @@ data:
 trainer:
   max_epochs: 5                # plain ddp from _t4x2.yaml: the VAE keeps its discriminator out of DDP
 
+callbacks:
+  ema:
+    # ~3k EMA updates in 5 epochs: 0.9999 would keep ~73% of the initial
+    # weights, so validation (run on EMA weights) would look untrained.
+    # 0.999 leaves ~4%. Return to 0.9999 for long runs.
+    params: {decay: 0.999}
+
 logger:
   params: {tags: [coco17, kl-vae, kaggle]}
