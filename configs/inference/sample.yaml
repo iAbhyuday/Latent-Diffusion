@@ -1,4 +1,5 @@
-# Generate images with a trained latent diffusion model.
+# Generate images with a trained latent diffusion model (unconditional, or
+# from prompts for text-conditioned models; prompts.json maps image -> prompt).
 # The checkpoint stores its config, including which stage-1 autoencoder
 # decodes the samples, so a checkpoint path is all this needs.
 #   python main.py infer -c configs/inference/sample.yaml \
@@ -16,3 +17,7 @@ inference:
   steps: 50                  # DDIM steps (null: the model's num_inference_steps)
   eta: 0.0                   # 0 = deterministic DDIM; 1 = DDPM-like noise
   save_latents: false        # true: also write latent shards (the decode task reads them)
+  # Text-conditioned models (configs/ldm/*-text.yaml):
+  # prompts: [a cat sleeping on a couch, a red bus on a city street]   # or a .txt file, one per line
+  # images_per_prompt: 4
+  # guidance_scale: 7.5        # null: the model's default; 1 = no guidance

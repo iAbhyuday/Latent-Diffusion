@@ -7,7 +7,8 @@ Tasks (``inference.task``):
   "names"}``) + ``meta.json`` with latent shape and statistics.
 * ``decode``: latent shards -> images (PNG).
 * ``sample``: a diffusion checkpoint (``LatentDiffusion``) -> generated
-  images (PNG), optionally also their latents as shards.
+  images (PNG), optionally also their latents as shards. Text-conditioned
+  models take ``prompts`` (list or text file) and ``guidance_scale``.
 
 The model is rebuilt from the run config that ``main.py fit`` stores in every
 checkpoint, so a checkpoint path is all inference needs. For checkpoints
@@ -270,28 +271,64 @@ def _decode(model, loader, names, out_dir, icfg, value_range, device, **_):
     return {"num_images": count}
 
 
+def _load_prompts(spec):
+    """``inference.prompts``: a list of strings, or a text file with one per line."""
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        with open(spec, encoding="utf-8") as f:
+            return [line.strip() for line in f if line.strip()]
+    return [str(p) for p in spec]
+
+
 def _sample(model, out_dir, icfg, device):
-    """Generate images with a diffusion model; optionally keep their latents."""
+    """Generate images with a diffusion model; optionally keep their latents.
+
+    Unconditional: ``num_images`` samples. Text-conditioned: with
+    ``prompts``, ``images_per_prompt`` samples per prompt (``prompts.json``
+    maps each image to its prompt); without, ``num_images`` unconditional ones.
+    """
     if not hasattr(model, "sample"):
         raise TypeError(f"task 'sample' needs a diffusion model, got {type(model).__name__}")
-    num, batch_size = int(icfg.get("num_images", 16)), int(icfg.get("batch_size", 16))
+    prompts = _load_prompts(icfg.get("prompts"))
+    if prompts:
+        per_prompt = int(icfg.get("images_per_prompt", 1))
+        jobs = [p for p in prompts for _ in range(per_prompt)]
+    else:
+        jobs = [None] * int(icfg.get("num_images", 16))
+    batch_size = int(icfg.get("batch_size", 16))
     gen = torch.Generator().manual_seed(int(icfg.get("seed", 0)))
+    extra = {}
+    if prompts:
+        extra["guidance_scale"] = icfg.get("guidance_scale")
     writer = None
     if icfg.get("save_latents", False):
         writer = _ShardWriter(out_dir, icfg.get("shard_size", 4096),
                               getattr(torch, icfg.get("latent_dtype", "float32")))
-    done = 0
-    while done < num:
-        n = min(batch_size, num - done)
-        latents = model.sample(n, generator=gen, steps=icfg.get("steps"), eta=float(icfg.get("eta", 0.0)))
+    prompt_of = {}
+    for start in range(0, len(jobs), batch_size):
+        batch_prompts = jobs[start:start + batch_size]
+        n = len(batch_prompts)
+        if prompts:
+            extra["prompts"] = batch_prompts
+        latents = model.sample(n, generator=gen, steps=icfg.get("steps"),
+                               eta=float(icfg.get("eta", 0.0)), **extra)
         images = model.to_unit(model.decode(latents)).cpu()
-        names = [f"sample_{done + i:05d}" for i in range(n)]
+        names = [f"sample_{start + i:05d}" for i in range(n)]
         for name, img in zip(names, images):
             save_image(img, _out_path(out_dir, name, ".png"))
+        if prompts:
+            prompt_of.update(zip(names, batch_prompts))
         if writer is not None:
             writer.add(latents.float().cpu(), names)
-        done += n
     if writer is not None:
         writer.flush()
-    return {"num_images": num, "seed": int(icfg.get("seed", 0)),
-            "steps": icfg.get("steps") or getattr(model, "num_inference_steps", None)}
+    if prompt_of:
+        with open(os.path.join(out_dir, "prompts.json"), "w", encoding="utf-8") as f:
+            json.dump(prompt_of, f, indent=2)
+    summary = {"num_images": len(jobs), "seed": int(icfg.get("seed", 0)),
+               "steps": icfg.get("steps") or getattr(model, "num_inference_steps", None)}
+    if prompts:
+        summary.update({"num_prompts": len(prompts),
+                        "guidance_scale": icfg.get("guidance_scale") or getattr(model, "guidance_scale", None)})
+    return summary

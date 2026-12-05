@@ -14,12 +14,16 @@ class LatentDiffusion(pl.LightningModule):
     """Denoising diffusion on latents of a frozen stage-1 autoencoder.
 
     Training works on precomputed latents (``encode`` inference task), so the
-    autoencoder is only needed to turn samples into images.
+    autoencoder is only needed to turn samples into images. With
+    ``conditioning`` set, batches are ``(latent, caption)`` and the U-Net
+    cross-attends to frozen text embeddings (classifier-free guidance).
 
     Args:
         unet: config for the denoiser, called as ``unet(x, t).sample``
-            (e.g. ``diffusers.UNet2DModel``). Its ``config.in_channels`` and
-            ``config.sample_size`` give the latent shape for sampling.
+            (e.g. ``diffusers.UNet2DModel``), or with
+            ``encoder_hidden_states=`` when conditioned
+            (``diffusers.UNet2DConditionModel``). Its ``config.in_channels``
+            and ``config.sample_size`` give the latent shape for sampling.
         noise_scheduler: config for the training noise schedule
             (e.g. ``diffusers.DDPMScheduler``). Its ``prediction_type``
             ("epsilon" or "v_prediction") sets the training target.
@@ -41,6 +45,15 @@ class LatentDiffusion(pl.LightningModule):
         val_timesteps: fixed timesteps at which validation loss is measured;
             each gets its own ``val_loss_t<step>`` curve.
         val_seed: seed for validation noise, so ``val_loss`` is deterministic.
+        conditioning: optional text-encoder config (e.g.
+            ``latent_diffusion.modules.FrozenCLIPTextEncoder``). Built lazily,
+            frozen, and kept out of checkpoints like ``first_stage``. Its
+            ``embed_dim`` must equal the U-Net's ``cross_attention_dim``.
+        cond_drop_prob: fraction of training captions replaced by the empty
+            prompt, so one model learns conditional and unconditional
+            denoising (needed for classifier-free guidance; 0.1 is standard).
+        guidance_scale: default classifier-free guidance scale for sampling
+            (1 = plain conditional sampling, higher = closer to the prompt).
     """
 
     def __init__(
@@ -57,6 +70,9 @@ class LatentDiffusion(pl.LightningModule):
         num_inference_steps: int = 50,
         val_timesteps: tuple = (100, 500, 900),
         val_seed: int = 0,
+        conditioning: dict = None,
+        cond_drop_prob: float = 0.0,
+        guidance_scale: float = 7.5,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -81,6 +97,43 @@ class LatentDiffusion(pl.LightningModule):
         # trained, not averaged by EMA, and not saved in this model's checkpoints.
         object.__setattr__(self, "_first_stage", None)
         object.__setattr__(self, "_first_stage_value_range", (-1.0, 1.0))
+        # Same for the frozen text encoder
+        self.conditioning_config = conditioning
+        self.cond_drop_prob = float(cond_drop_prob)
+        self.guidance_scale = float(guidance_scale)
+        object.__setattr__(self, "_text_encoder", None)
+
+    # ---- text conditioning -------------------------------------------------------
+    @property
+    def conditional(self) -> bool:
+        return self.conditioning_config is not None
+
+    @property
+    def text_encoder(self):
+        """The frozen text encoder (built on first use), or None if unconditional."""
+        if self._text_encoder is None and self.conditional:
+            encoder = instantiate_from_config(self.conditioning_config).eval()
+            for p in encoder.parameters():
+                p.requires_grad = False
+            cross_dim = getattr(self.unet.config, "cross_attention_dim", None)
+            if cross_dim is not None and cross_dim != encoder.embed_dim:
+                raise ValueError(f"text encoder embed_dim {encoder.embed_dim} != "
+                                 f"unet cross_attention_dim {cross_dim}")
+            object.__setattr__(self, "_text_encoder", encoder)
+        if self._text_encoder is not None:
+            self._text_encoder.to(self.device)
+        return self._text_encoder
+
+    @torch.no_grad()
+    def encode_text(self, prompts):
+        return self.text_encoder(list(prompts)).to(self.device)
+
+    def _drop_captions(self, captions):
+        """Replace a ``cond_drop_prob`` fraction of captions with the null prompt."""
+        if not self.cond_drop_prob:
+            return list(captions)
+        drop = torch.rand(len(captions)) < self.cond_drop_prob
+        return ["" if d else c for c, d in zip(captions, drop.tolist())]
 
     # ---- latent shape / scale ------------------------------------------------
     @property
@@ -175,7 +228,9 @@ class LatentDiffusion(pl.LightningModule):
         return clipped / snr if self.prediction_type == "epsilon" else clipped / (snr + 1)
 
     def denoise(self, x, t, cond=None):
-        return self.unet(x, t).sample
+        if cond is None:
+            return self.unet(x, t).sample
+        return self.unet(x, t, encoder_hidden_states=cond).sample
 
     def diffusion_loss(self, latents, noise, t, cond=None):
         """Per-sample loss at timesteps ``t``."""
@@ -189,22 +244,24 @@ class LatentDiffusion(pl.LightningModule):
 
     def training_step(self, batch, batch_idx):
         latents = batch[0]
+        cond = self.encode_text(self._drop_captions(batch[1])) if self.conditional else None
         noise = torch.randn_like(latents)
         t = torch.randint(0, self.noise_scheduler.config.num_train_timesteps, (latents.shape[0],),
                           device=latents.device)
-        loss = self.diffusion_loss(latents, noise, t).mean()
+        loss = self.diffusion_loss(latents, noise, t, cond).mean()
         self.log("loss", loss, on_step=True, on_epoch=True, prog_bar=True)
         return loss
 
     def validation_step(self, batch, batch_idx):
         """Deterministic: fixed noise per batch and fixed timesteps."""
         latents = batch[0]
+        cond = self.encode_text(batch[1]) if self.conditional else None   # no caption dropout
         gen = torch.Generator().manual_seed(self.val_seed + batch_idx)
         noise = torch.randn(latents.shape, generator=gen).to(latents)
         losses = []
         for step in self.val_timesteps:
             t = torch.full((latents.shape[0],), step, device=latents.device, dtype=torch.long)
-            loss = self.diffusion_loss(latents, noise, t).mean()
+            loss = self.diffusion_loss(latents, noise, t, cond).mean()
             self.log(f"val_loss_t{step}", loss, on_epoch=True)
             losses.append(loss)
         val_loss = torch.stack(losses).mean()
@@ -220,8 +277,30 @@ class LatentDiffusion(pl.LightningModule):
         return DDIMScheduler.from_config(self.noise_scheduler.config)
 
     @torch.no_grad()
-    def sample(self, num: int, generator: torch.Generator = None, steps: int = None, eta: float = 0.0):
-        """Generate ``num`` latents (unscaled, ready for ``decode``)."""
+    def sample(self, num: int, generator: torch.Generator = None, steps: int = None, eta: float = 0.0,
+               prompts=None, guidance_scale: float = None):
+        """Generate ``num`` latents (unscaled, ready for ``decode``).
+
+        For a conditioned model, ``prompts`` is one string per sample (a
+        single string is repeated; none means unconditional samples), and
+        ``guidance_scale`` (default: the model's) mixes the conditional and
+        unconditional predictions: ``uncond + scale * (cond - uncond)``.
+        """
+        cond = uncond = None
+        scale = self.guidance_scale if guidance_scale is None else float(guidance_scale)
+        if self.conditional:
+            if prompts is None:
+                prompts = [""] * num
+            elif isinstance(prompts, str):
+                prompts = [prompts] * num
+            if len(prompts) != num:
+                raise ValueError(f"got {len(prompts)} prompts for {num} samples")
+            cond = self.encode_text(prompts)
+            if scale != 1.0:
+                uncond = self.encode_text([""] * num)
+        elif prompts is not None:
+            raise ValueError("this model is unconditional: prompts are not supported")
+
         sampler = self.make_sampler()
         sampler.set_timesteps(steps or self.num_inference_steps, device=self.device)
         x = torch.randn((num, *self.latent_shape), generator=generator).to(self.device)
@@ -229,7 +308,12 @@ class LatentDiffusion(pl.LightningModule):
         for t in sampler.timesteps:
             model_in = sampler.scale_model_input(x, t)
             t_batch = torch.full((num,), int(t), device=self.device, dtype=torch.long)
-            out = self.denoise(model_in, t_batch)
+            if uncond is not None:  # one batched pass for both predictions
+                out_u, out_c = self.denoise(torch.cat([model_in, model_in]), torch.cat([t_batch, t_batch]),
+                                            torch.cat([uncond, cond])).chunk(2)
+                out = out_u + scale * (out_c - out_u)
+            else:
+                out = self.denoise(model_in, t_batch, cond)
             x = sampler.step(out, t, x, eta=eta, generator=generator).prev_sample
         return x / self._scale()
 

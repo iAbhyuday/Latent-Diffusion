@@ -1,0 +1,63 @@
+# Stage 2: caption-conditioned latent diffusion on COCO-17 latents of coco17-kl,
+# with a frozen CLIP ViT-L/14 text encoder and classifier-free guidance.
+# Uses the same latents as coco17-kl-uncond (see that file for the encode
+# steps) plus the COCO caption annotations.
+#   python main.py fit -c configs/ldm/coco17-kl-text.yaml
+base: coco17-kl-uncond.yaml
+name: ldm-coco17-kl-text
+captions_dir: ${data_root}/coco17/annotations
+
+model:
+  params:
+    unet:                          # 101.3M parameters; replaces the base's UNet2DModel
+      target: diffusers.UNet2DConditionModel
+      params:
+        sample_size: 16
+        in_channels: 8
+        out_channels: 8
+        layers_per_block: 2
+        block_out_channels: [128, 256, 512]
+        down_block_types: [DownBlock2D, CrossAttnDownBlock2D, CrossAttnDownBlock2D]
+        up_block_types: [CrossAttnUpBlock2D, CrossAttnUpBlock2D, UpBlock2D]
+        mid_block_type: UNetMidBlock2DCrossAttn
+        cross_attention_dim: 768   # = the text encoder's embed_dim
+        attention_head_dim: 8
+    conditioning:                  # frozen; first use downloads ~1.7 GB (cached)
+      target: latent_diffusion.modules.FrozenCLIPTextEncoder
+      params: {version: openai/clip-vit-large-patch14, max_length: 77}
+    cond_drop_prob: 0.1            # 10% empty captions: enables classifier-free guidance
+    guidance_scale: 7.5            # default at sampling; small COCO models often look best at 3-7
+
+data:
+  params:
+    train:
+      target: latent_diffusion.data.CaptionedLatents
+      params:
+        root: "${latents_dir}/train"
+        captions_file: "${captions_dir}/captions_train2017.json"
+        random_caption: true       # one of ~5 captions per image, chosen each time
+    validation:
+      target: latent_diffusion.data.CaptionedLatents
+      params:
+        root: "${latents_dir}/val"
+        captions_file: "${captions_dir}/captions_val2017.json"
+        random_caption: false      # first caption: deterministic val_loss
+
+callbacks:
+  samples:                         # the same prompts every time (val/samples in W&B)
+    target: latent_diffusion.callbacks.SampleImages
+    params:
+      every_n_epochs: 5
+      seed: 0
+      prompts:
+        - a red double decker bus driving down a city street
+        - a plate of food with broccoli and rice
+        - a cat sleeping on a couch
+        - a group of people flying kites on a beach
+        - a giraffe standing next to a tree
+        - a kitchen with white cabinets and a window
+        - a man riding a wave on a surfboard
+        - a clock tower in the middle of a town
+
+logger:
+  params: {tags: [coco17, ldm, text]}

@@ -1,0 +1,38 @@
+# Seconds-long text-conditioned latent diffusion run: random latents with
+# fixed captions and a toy text encoder (no CLIP download).
+#   python main.py fit -c configs/debug/tiny-ldm-text.yaml
+base: tiny-ldm.yaml
+name: debug-tiny-ldm-text
+
+model:
+  params:
+    unet:
+      target: diffusers.UNet2DConditionModel
+      params:
+        sample_size: 16
+        in_channels: 8
+        out_channels: 8
+        layers_per_block: 1
+        block_out_channels: [32, 64]
+        down_block_types: [DownBlock2D, CrossAttnDownBlock2D]
+        up_block_types: [CrossAttnUpBlock2D, UpBlock2D]
+        mid_block_type: UNetMidBlock2DCrossAttn
+        cross_attention_dim: 32
+        attention_head_dim: 8
+        norm_num_groups: 8
+    conditioning:
+      target: latent_diffusion.modules.ToyTextEncoder
+      params: {embed_dim: 32, max_length: 8}
+    cond_drop_prob: 0.5            # high, to exercise both paths in a few steps
+    guidance_scale: 2.0
+
+data:
+  params:
+    train:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 16, channels: 8, resolution: 16,
+               captions: [a red bus, a cat on a couch, a plate of food, kites on a beach]}
+    validation:
+      target: latent_diffusion.data.RandomImages
+      params: {num_images: 8, channels: 8, resolution: 16, seed: 1,
+               captions: [a red bus, a cat on a couch]}
