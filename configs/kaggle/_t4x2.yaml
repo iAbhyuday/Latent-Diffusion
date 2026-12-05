@@ -9,7 +9,18 @@ trainer:
   accelerator: gpu
   devices: 2
   strategy: ddp                # one process per GPU; launch as a script (`!python main.py ...`)
+  # If no NCCL setting below works, gloo avoids NCCL entirely (slower: gradients go via the CPU):
+  #   strategy: {target: pytorch_lightning.strategies.DDPStrategy, params: {process_group_backend: gloo}}
   precision: 16-mixed          # T4 (Turing) has no bf16
+
+# NCCL settings for 2-GPU DDP. Run the kaggle/ddp-check kernel
+# (scripts/nccl_check.py) to see which work on the current Kaggle image, then
+# set the first passing row here. null = leave unset; shell values win.
+env:
+  NCCL_P2P_DISABLE: null       # 1: no direct GPU-to-GPU copies
+  NCCL_SHM_DISABLE: null       # 1: no shared-memory transport (sockets instead)
+  NCCL_CUMEM_ENABLE: null      # 0: older allocator (cuMem can hang with older drivers)
+  NCCL_IB_DISABLE: null        # 1: no InfiniBand probing
 
 data:
   params:

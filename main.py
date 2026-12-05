@@ -7,13 +7,16 @@
 
 Training config sections (see configs/ and README.md):
     model, data          {target, params} built with instantiate_from_config
-    trainer              kwargs for pytorch_lightning.Trainer
+    trainer              kwargs for pytorch_lightning.Trainer; `strategy` may be a
+                         {target, params} object, e.g. DDPStrategy with process_group_backend: gloo
     callbacks            name -> {target, params}; set a name to null to drop it
     logger               {target, params}, or false; omitted = Lightning default
     seed                 optional, passed to seed_everything
     float32_matmul_precision  optional ("high" enables TF32 on Ampere+)
     resume               optional checkpoint to resume full training state from
     init_from            optional checkpoint to load model weights from (fresh run)
+    env                  optional NAME: value environment variables set before training
+                         (e.g. NCCL_P2P_DISABLE: 1). Variables already set in the shell win.
 
 Checkpoint paths may be local or on the Hugging Face Hub:
 hf://<owner>/<repo>[@revision]/<path/in/repo>. Resuming also continues the
@@ -23,6 +26,7 @@ sets one explicitly.
 import argparse
 import inspect
 import json
+import os
 import sys
 
 import torch
@@ -75,15 +79,37 @@ def logger_config_for_resume(logger_cfg, ckpt_path: str):
     return {**logger_cfg, "params": params}
 
 
+def apply_env(cfg: dict) -> dict:
+    """Set the config's `env:` variables (shell values take precedence).
+
+    Runs before the Trainer starts, so DDP worker processes inherit them; this
+    is how NCCL settings (NCCL_P2P_DISABLE, ...) live in config.
+    """
+    applied = {}
+    for name, value in (cfg.get("env") or {}).items():
+        if value is None:
+            continue
+        if name not in os.environ:
+            os.environ[name] = str(value)
+            applied[name] = str(value)
+    if applied:
+        print("env from config:", " ".join(f"{k}={v}" for k, v in applied.items()))
+    return applied
+
+
 def build_trainer(cfg: dict, resume_from: str = None) -> pl.Trainer:
     callbacks = [instantiate_from_config(c) for c in (cfg.get("callbacks") or {}).values() if c]
     callbacks.append(SaveConfig(cfg))
     logger_cfg = logger_config_for_resume(cfg.get("logger", True), resume_from)
     logger = instantiate_from_config(logger_cfg) if isinstance(logger_cfg, dict) else logger_cfg
-    return pl.Trainer(**(cfg.get("trainer") or {}), logger=logger, callbacks=callbacks)
+    trainer_kwargs = dict(cfg.get("trainer") or {})
+    if isinstance(trainer_kwargs.get("strategy"), dict):  # e.g. DDPStrategy(process_group_backend="gloo")
+        trainer_kwargs["strategy"] = instantiate_from_config(trainer_kwargs["strategy"])
+    return pl.Trainer(**trainer_kwargs, logger=logger, callbacks=callbacks)
 
 
 def setup(cfg: dict):
+    apply_env(cfg)
     if cfg.get("seed") is not None:
         pl.seed_everything(cfg["seed"], workers=True)
     if cfg.get("float32_matmul_precision"):
