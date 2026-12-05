@@ -3,22 +3,21 @@
 #   !python main.py fit -c configs/kaggle/coco17-kl.yaml
 # Remove the max_images limits (and raise max_epochs) for a full run.
 #
-# Runs on ONE of the two T4s for now: 2-GPU DDP hangs at the first gradient
-# all-reduce on the current Kaggle image (torch 2.11 + NCCL 2.32), even with
-# NCCL_P2P_DISABLE=1. To retry 2 GPUs:
-#   --set trainer.devices=2 trainer.strategy=ddp model.params.grad_acc_steps=2 data.params.num_workers=2
+# Both T4s, with DDP from _t4x2.yaml (the earlier 2-GPU hang was a rank-0-only
+# trainer.log_dir read in SaveConfig, fixed in #13; NCCL defaults work here).
+# One GPU instead (same effective batch):
+#   --set trainer.devices=1 trainer.strategy=auto model.params.grad_acc_steps=4 data.params.num_workers=4
 base: [../coco17-kl.yaml, _t4x2.yaml]
 name: kaggle-coco17-kl
 
 model:
   params:
-    grad_acc_steps: 4          # 16 x 1 GPU x 4 = effective batch 64, as lr 2.9e-4 assumes
+    grad_acc_steps: 2          # 16 per GPU x 2 GPUs x 2 = effective batch 64, as lr 2.9e-4 assumes
     disc_start: 1000           # generator steps (~3 of 5 epochs); the full config uses 10000
 
 data:
   params:
     batch_size: 16             # per GPU
-    num_workers: 4             # one process: all 4 Kaggle CPU cores
     val_batch_size: 16
     train:
       params:
@@ -30,9 +29,7 @@ data:
         max_images: 1000
 
 trainer:
-  max_epochs: 5
-  devices: 1                   # see the note at the top
-  strategy: auto
+  max_epochs: 5                # 2 GPUs + ddp come from _t4x2.yaml
 
 callbacks:
   ema:
