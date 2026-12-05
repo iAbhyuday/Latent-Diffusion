@@ -2,7 +2,6 @@
 #   python main.py fit -c configs/debug/tiny-vq.yaml
 base: ../cifar10-vq.yaml
 name: debug-tiny-vq
-output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
 
 model:
   params:

@@ -1,0 +1,66 @@
+# Runtime settings shared by every training config: paths, trainer defaults,
+# checkpointing, monitoring and Hub upload. Experiment configs inherit this with
+#   base: _base/runtime.yaml
+# and list only what is specific to them (model, data, max_epochs, precision,
+# and any callback values they change). Mappings merge key by key, lists are
+# replaced, and `null` drops an inherited component.
+#
+# Not a runnable config on its own: it expects the experiment to define
+# `name` and `value_range`.
+
+data_root: ${env:DATA_ROOT,./data}
+output_dir: ${env:OUTPUT_ROOT,./runs}/${name}
+
+trainer:
+  accelerator: auto
+  devices: 1                   # the EMA callback is not multi-GPU aware
+  log_every_n_steps: 10
+  default_root_dir: ${output_dir}
+
+callbacks:
+  ema: null                    # models that use EMA set {target: latent_diffusion.callbacks.EMA, ...}
+  reconstructions:             # input | reconstruction pairs from validation
+    target: latent_diffusion.callbacks.ImageReconstruction
+    params: {num_images: 8, value_range: "${value_range}"}
+  checkpoint:                  # best model by a validation metric
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      monitor: val_loss
+      mode: min
+      save_top_k: 1
+      filename: "best-{epoch:02d}"
+  last_checkpoint:             # rolling last.ckpt for --resume
+    # Separate unmonitored callback on purpose: with save_last=True on the
+    # monitored one, Lightning only refreshes last.ckpt when the metric improves.
+    target: pytorch_lightning.callbacks.ModelCheckpoint
+    params:
+      dirpath: ${output_dir}/checkpoints
+      filename: last
+      every_n_train_steps: null   # e.g. 2000: also save mid-epoch (preemptible instances)
+  lr_monitor:
+    target: pytorch_lightning.callbacks.LearningRateMonitor
+    params: {logging_interval: step}
+  wandb_watch:                 # gradient histograms (no-op unless the logger is W&B)
+    target: latent_diffusion.callbacks.WandbWatch
+    params: {log: gradients, log_freq: 1000}
+  hub:                         # mirror checkpoints to the Hugging Face Hub
+    # Off until a repo is given: export HF_REPO_ID=<user>/<repo> (and HF_TOKEN),
+    # or --set callbacks.hub.params.repo_id=<user>/<repo>
+    target: latent_diffusion.callbacks.HubCheckpointUpload
+    params:
+      repo_id: ${env:HF_REPO_ID,null}
+      dirpath: ${output_dir}/checkpoints
+      patterns: [last.ckpt, "best-*.ckpt"]
+      every_n_epochs: 1
+      private: true
+
+logger:                        # W&B: needs WANDB_API_KEY or `wandb login`; WANDB_MODE=offline logs locally
+  target: pytorch_lightning.loggers.WandbLogger
+  params:
+    project: ${env:WANDB_PROJECT,latent-diffusion}
+    entity: ${env:WANDB_ENTITY,null}
+    name: ${name}
+    tags: []                   # experiments set their own, e.g. [coco17, kl-vae]
+    save_dir: ${output_dir}
+    log_model: false           # checkpoints go to the Hugging Face Hub instead (callbacks.hub)

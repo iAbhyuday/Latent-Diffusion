@@ -108,9 +108,25 @@ def test_instantiate_and_supported_kwargs():
     assert float(frac) == 0.75
 
 
-@pytest.mark.parametrize(
-    "path", sorted(glob.glob(os.path.join(REPO, "configs", "**", "*.yaml"), recursive=True))
-)
+ALL_CONFIGS = sorted(glob.glob(os.path.join(REPO, "configs", "**", "*.yaml"), recursive=True))
+# Files under configs/_base/ are partial (inherited via `base:`), not runnable on their own
+RUNNABLE_CONFIGS = [p for p in ALL_CONFIGS if f"{os.sep}_base{os.sep}" not in p]
+TRAINING_CONFIGS = [p for p in RUNNABLE_CONFIGS if f"{os.sep}inference{os.sep}" not in p]
+
+
+@pytest.mark.parametrize("path", RUNNABLE_CONFIGS)
 def test_every_shipped_config_resolves(path):
     cfg = load_config(path)
     assert cfg
+
+
+@pytest.mark.parametrize("path", TRAINING_CONFIGS)
+def test_training_configs_inherit_shared_runtime(path):
+    """Every training config gets paths, last.ckpt and the logger from _base/runtime.yaml."""
+    cfg = load_config(path)
+    assert cfg["output_dir"].endswith(cfg["name"])
+    assert cfg["trainer"]["default_root_dir"] == cfg["output_dir"]
+    last = cfg["callbacks"]["last_checkpoint"]["params"]
+    assert last["filename"] == "last" and last["dirpath"] == f"{cfg['output_dir']}/checkpoints"
+    if cfg.get("logger"):
+        assert cfg["logger"]["params"]["name"] == cfg["name"]
