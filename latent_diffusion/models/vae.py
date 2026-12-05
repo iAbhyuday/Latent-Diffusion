@@ -104,6 +104,13 @@ class VAE(pl.LightningModule):
             The VAE uses manual optimization, so set clipping here, not on
             the Trainer.
         logvar_init: initial value of the learnable output log-variance.
+        posterior_logvar_max: upper bound on the posterior log-variance
+            (default 4, i.e. std <= ~7.4). Out-of-range values keep their
+            gradient, so the KL term pulls them back (see
+            `modules.kl.clamp_keep_grad`).
+        max_nonfinite_steps: a micro-batch whose loss is NaN/inf on any GPU
+            is skipped on every GPU; after this many in a row, training stops
+            with an error instead of silently freezing (0 disables the stop).
         value_range: range of the input images; only used for PSNR.
     """
     def __init__(
@@ -128,6 +135,8 @@ class VAE(pl.LightningModule):
         gradient_clip_val: float = 1.0,
         logvar_init: float = 0.0,
         value_range: tuple = (-1.0, 1.0),
+        posterior_logvar_max: float = 4.0,
+        max_nonfinite_steps: int = 20,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -148,11 +157,15 @@ class VAE(pl.LightningModule):
         self.beta = float(kl_weight)
         self.p_weight = float(perceptual_weight)
         self.data_span = float(value_range[1]) - float(value_range[0])
+        self.max_nonfinite_steps = int(max_nonfinite_steps)
+        self._nonfinite_streak = 0
+        self._nonfinite_total = 0
 
         self.encoder = instantiate_from_config(encoder)
         # One 1x1 conv from encoder features to (mean, logvar); a separate
         # pre-bottleneck 1x1 conv in front of it added nothing (linear o linear).
-        self.kl = KLBottleNeck(self.encoder.out_channels, out_channels=embed_dim)
+        self.kl = KLBottleNeck(self.encoder.out_channels, out_channels=embed_dim,
+                               logvar_max=posterior_logvar_max)
         self.decoder = instantiate_from_config(decoder)
         self.post_quant = nn.Conv2d(embed_dim, self.decoder.in_channels, kernel_size=1)
 
@@ -177,11 +190,16 @@ class VAE(pl.LightningModule):
 
     # ---- model -------------------------------------------------------------
     def encode(self, x, sample: bool = True):
-        """Returns (z, per-sample KL summed over latents, mean of mu, mean of sigma)."""
+        """Returns (z, per-sample KL summed over latents, mean of mu, mean of sigma).
+
+        The posterior (sampling and KL) is computed in fp32, see KLBottleNeck.
+        """
         mean, logvar = self.kl.moments(self.encoder(x))
         std = torch.exp(0.5 * logvar)
-        z = mean + std * torch.randn_like(mean) if sample else mean
-        kl = 0.5 * torch.sum(mean.pow(2) + logvar.exp() - 1.0 - logvar, dim=[1, 2, 3])
+        z = self.kl.sample(mean, std) if sample else mean
+        kl = self.kl.kl_divergence(mean, logvar)
+        # Extremes, for monitoring: averages hide a few runaway latents
+        self._posterior_extremes = (logvar.detach().max(), mean.detach().abs().max())
         return z, kl, mean.mean(), std.mean()
 
     def decode(self, z):
@@ -293,6 +311,31 @@ class VAE(pl.LightningModule):
         if params and self.gradient_clip_val:
             torch.nn.utils.clip_grad_norm_(params, max_norm=self.gradient_clip_val)
 
+    def _all_finite(self, *tensors) -> bool:
+        """True if every tensor is finite on every GPU.
+
+        The decision is shared (one all-reduce), so all GPUs take the same
+        branch: skipping on one GPU only would deadlock DDP.
+        """
+        local = all(bool(torch.isfinite(t).all()) for t in tensors)
+        if self._world_size() == 1:
+            return local
+        return bool(self.trainer.strategy.reduce_boolean_decision(local, all=True))
+
+    def _skip_nonfinite(self, g_opt, d_opt):
+        """Drop the current accumulation group and count the skip."""
+        g_opt.zero_grad()
+        d_opt.zero_grad()
+        self._nonfinite_streak += 1
+        self._nonfinite_total += 1
+        self.log("nonfinite_skips", float(self._nonfinite_total), on_step=True, on_epoch=False, logger=True)
+        if self.max_nonfinite_steps and self._nonfinite_streak >= self.max_nonfinite_steps:
+            raise FloatingPointError(
+                f"training loss was NaN/inf for {self._nonfinite_streak} micro-batches in a row "
+                f"(step {self.global_step}); the model has diverged. Check the 'posterior_logvar_max' and "
+                "'posterior_mu_absmax' charts, lower the learning rate, or restart from an earlier checkpoint."
+            )
+
     # ---- training ----------------------------------------------------------
     def training_step(self, batch, batch_idx):
         input_image, _ = batch
@@ -312,6 +355,18 @@ class VAE(pl.LightningModule):
         w_nll = self._nll(l1 + self.p_weight * lp).mean()
         kl_term = self.beta * kl_loss / num_pixels
         total_loss = w_nll + kl_term
+
+        # NaN/inf guard. Checked before the discriminator sees the fakes: its
+        # BatchNorm would otherwise store NaN in its running statistics.
+        # The backward pass still runs (DDP expects one on every GPU), but its
+        # gradients are thrown away instead of stepped.
+        if not self._all_finite(total_loss.detach(), x_.detach()):
+            with self._grad_sync(step_now):
+                self.manual_backward(total_loss / group)
+            self.untoggle_optimizer(g_opt)
+            self._skip_nonfinite(g_opt, d_opt)
+            return None
+        self._nonfinite_streak = 0
 
         # Discriminator adversarial loss (only after warm-up). Reals go through
         # with the fakes (detached: no gradient needed) so the generator is scored
@@ -356,6 +411,9 @@ class VAE(pl.LightningModule):
         self.log("logvar", self.logvar.detach(), on_step=True, on_epoch=False, logger=True)
         self.log("mu", mean, on_step=True, prog_bar=True, on_epoch=False, logger=True)
         self.log("std", std, on_step=True, prog_bar=True, on_epoch=False, logger=True)
+        logvar_max, mu_absmax = self._posterior_extremes
+        self.log("posterior_logvar_max", logvar_max, on_step=True, on_epoch=False, logger=True)
+        self.log("posterior_mu_absmax", mu_absmax, on_step=True, on_epoch=False, logger=True)
         self.log("kl", kl_loss.detach(), on_step=True, on_epoch=True, logger=True)
         self.log("kl_loss", kl_term.detach(), on_step=True, on_epoch=True, prog_bar=True, logger=True)
         self.log("l1", l1.mean().detach(), on_step=True, on_epoch=True, logger=True)

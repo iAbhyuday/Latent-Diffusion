@@ -242,3 +242,77 @@ def test_attention_projection_gets_contiguous_input():
     blk.proj_out.register_forward_pre_hook(lambda mod, args: seen.update(contiguous=args[0].is_contiguous()))
     blk(torch.randn(2, 64, 8, 8))
     assert seen["contiguous"] is True
+
+
+def test_posterior_logvar_bound_keeps_gradient():
+    """Out-of-range log-variances must still feel the KL term. A plain clamp has
+    zero gradient there, so a runaway value could never come back (the Kaggle
+    run diverged with raw log-variances of 160)."""
+    from latent_diffusion.modules.kl import KLBottleNeck, clamp_keep_grad
+
+    raw = torch.tensor([-50.0, 0.0, 160.0], requires_grad=True)
+    out = clamp_keep_grad(raw, -30.0, 4.0)
+    assert out.tolist() == [-30.0, 0.0, 4.0]
+    kl = KLBottleNeck.kl_divergence(torch.zeros(1, 3, 1, 1), out.view(1, 3, 1, 1))
+    kl.sum().backward()
+    assert raw.grad[2] > 0          # gradient descent lowers the runaway value
+    assert raw.grad[0] < 0          # ... and raises the collapsed one
+
+
+def test_posterior_is_fp32_and_finite_at_the_bound_under_autocast():
+    from latent_diffusion.modules.kl import KLBottleNeck
+
+    kl = KLBottleNeck(4, 2)
+    with torch.no_grad():
+        kl.conv.weight.zero_()
+        kl.conv.bias.copy_(torch.tensor([100.0, 100.0, 200.0, 200.0]))  # huge mean and logvar
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        mean, logvar = kl.moments(torch.zeros(2, 4, 3, 3))
+        z, divergence, _, _ = kl(torch.zeros(2, 4, 3, 3))
+    assert mean.dtype == logvar.dtype == z.dtype == torch.float32
+    assert logvar.max().item() == kl.logvar_max
+    assert torch.isfinite(z).all() and torch.isfinite(divergence).all()
+
+
+class _NaNLoss:
+    """Makes the reconstruction loss NaN on chosen training calls."""
+    def __init__(self, model, bad_calls):
+        self.calls, self.bad = 0, set(bad_calls)
+        self.orig = model._reconstruction_terms
+
+    def __call__(self, x, x_):
+        l1, lp = self.orig(x, x_)
+        if torch.is_grad_enabled():
+            self.calls += 1
+            if self.calls in self.bad:
+                l1 = l1 * float("nan")
+        return l1, lp
+
+
+def test_nonfinite_loss_skips_the_step_and_keeps_discriminator_clean():
+    pytest.importorskip("lpips")
+    cfg = tiny_vae_cfg(disc_start=0)
+    model = instantiate_from_config(cfg["model"])
+    model._reconstruction_terms = _NaNLoss(model, bad_calls={2})
+    data = instantiate_from_config(cfg["data"])
+    trainer = pl.Trainer(accelerator="cpu", max_epochs=1, limit_train_batches=4, limit_val_batches=0,
+                         logger=False, enable_progress_bar=False, enable_checkpointing=False,
+                         enable_model_summary=False, num_sanity_val_steps=0)
+    trainer.fit(model, datamodule=data)
+    assert model._nonfinite_total == 1 and model._nonfinite_streak == 0
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+    assert all(torch.isfinite(b).all() for b in model.discriminator.buffers())
+    assert model._total_generator_steps() == 4 and trainer.global_step < 2 * 4  # one step skipped
+
+
+def test_persistent_nonfinite_loss_stops_training():
+    pytest.importorskip("lpips")
+    cfg = tiny_vae_cfg(max_nonfinite_steps=3)
+    model = instantiate_from_config(cfg["model"])
+    model._reconstruction_terms = _NaNLoss(model, bad_calls=range(1, 100))
+    data = instantiate_from_config(cfg["data"])
+    trainer = pl.Trainer(accelerator="cpu", max_epochs=1, limit_train_batches=4, limit_val_batches=0,
+                         logger=False, enable_progress_bar=False, enable_checkpointing=False,
+                         enable_model_summary=False, num_sanity_val_steps=0)
+    with pytest.raises(FloatingPointError, match="3 micro-batches in a row"):
+        trainer.fit(model, datamodule=data)
