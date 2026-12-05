@@ -314,13 +314,13 @@ class VAE(pl.LightningModule):
         mse = (((x - x_) / self.data_span) ** 2).mean(dim=[1, 2, 3])
         psnr = 10 * torch.log10(1.0 / mse.clamp_min(1e-10))
         val_loss = self._nll(rec).mean() + self.beta * kl.mean() / x[0].numel()
-        self.log("val_l1", l1.mean(), on_epoch=True, logger=True)
-        self.log("val_lpips", lp.mean(), on_epoch=True, logger=True)
-        self.log("val_psnr", psnr.mean(), on_epoch=True, prog_bar=True, logger=True)
-        self.log("val_kl", kl.mean(), on_epoch=True, logger=True)
+        self.log("val_l1", l1.mean(), on_epoch=True, logger=True, sync_dist=True)
+        self.log("val_lpips", lp.mean(), on_epoch=True, logger=True, sync_dist=True)
+        self.log("val_psnr", psnr.mean(), on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
+        self.log("val_kl", kl.mean(), on_epoch=True, logger=True, sync_dist=True)
         # Plain reconstruction error (no learned scale): use this to pick checkpoints
-        self.log("val_rec", rec.mean(), on_epoch=True, prog_bar=True, logger=True)
-        self.log("val_loss", val_loss, on_epoch=True, prog_bar=True, logger=True)
+        self.log("val_rec", rec.mean(), on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
+        self.log("val_loss", val_loss, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
         return val_loss
 
     def get_last_layer(self):

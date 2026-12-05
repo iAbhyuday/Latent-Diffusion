@@ -1,0 +1,12 @@
+# Encode COCO val images for stage-2 validation, on one T4.
+#   !python main.py infer -c configs/kaggle/encode-coco17-val.yaml
+base: encode-coco17-train.yaml
+
+inference:
+  output_dir: ${latents_dir}/val
+  flip: false
+
+input:
+  params:
+    root: "${coco_root}/val2017"
+    max_images: 1000

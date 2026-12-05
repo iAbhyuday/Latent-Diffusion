@@ -102,10 +102,10 @@ class VQVAE(pl.LightningModule):
         recon_loss = torch.abs(input_image.contiguous() - x_.contiguous()).mean()
         ploss = self.perceptual_loss(x_, input_image)
         total_loss = self._total_loss(recon_loss, ploss, commitment_loss, codebook_loss)
-        self.log("val_ploss", ploss, on_step=False, on_epoch=True, prog_bar=True, logger=True)
-        self.log("val_commit_loss", commitment_loss, on_step=False, on_epoch=True, prog_bar=True, logger=True)
-        self.log("val_recon_loss", recon_loss,  on_epoch=True, prog_bar=True, logger=True)
-        self.log("val_loss", total_loss,  on_epoch=True, prog_bar=True, logger=True)
+        self.log("val_ploss", ploss, on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
+        self.log("val_commit_loss", commitment_loss, on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
+        self.log("val_recon_loss", recon_loss,  on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
+        self.log("val_loss", total_loss,  on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
         return total_loss
 
     def configure_optimizers(self):

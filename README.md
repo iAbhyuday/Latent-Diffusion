@@ -150,6 +150,44 @@ mid-epoch saves on preemptible instances, set
 `callbacks.last_checkpoint.params.every_n_train_steps`. COCO is read straight
 from the `train2017/` and `val2017/` image folders (annotations not needed).
 
+### Kaggle (GPU T4 x2)
+
+`configs/kaggle/` holds test-scale versions of both stages for Kaggle's two
+16 GB T4s:
+- **Multi-GPU:** DDP across both GPUs, with `16-mixed` precision (T4s have no
+  bf16).
+- **Batch sizes:** per GPU, chosen so the effective batch matches what each
+  config's learning rate assumes.
+- **Scale:** a 20k-image COCO subset.
+
+They layer `_t4x2.yaml` (hardware) and `_paths.yaml` (Kaggle paths) on top of
+the regular configs with `base: [..., _t4x2.yaml]`.
+
+| Config | Runs |
+|---|---|
+| `kaggle/coco17-kl.yaml` | stage 1, 5 epochs, GAN from step 1000 |
+| `kaggle/encode-coco17-{train,val}.yaml` | latents for stage 2 (train with flips) |
+| `kaggle/ldm-coco17-kl-uncond.yaml` | stage 2, unconditional, 20 epochs |
+| `kaggle/ldm-coco17-kl-text.yaml` | stage 2, captions + CLIP, 20 epochs |
+
+`kaggle/latent-diffusion-t4x2.ipynb` runs everything in order:
+1. 2-GPU smoke tests of every tiny model.
+2. Stage 1, then reconstructions.
+3. Encoding.
+4. Both stage-2 models, each followed by sampling.
+
+It reads `WANDB_API_KEY`, `HF_TOKEN` and `HF_REPO_ID` from Kaggle Secrets when
+present. To push and run it from your machine with the Kaggle CLI:
+
+```bash
+uv tool install --with six kaggle   # kaggle 2.2.5 forgets to declare `six`
+# create an API token at kaggle.com/settings -> ~/.kaggle/kaggle.json (chmod 600)
+# set "id" in kaggle/kernel-metadata.json to <your-username>/latent-diffusion-t4x2
+kaggle kernels push -p kaggle      # requests GPU T4 x2 (machine_shape: NvidiaTeslaT4) + COCO dataset
+kaggle kernels status <your-username>/latent-diffusion-t4x2
+kaggle kernels output <your-username>/latent-diffusion-t4x2 -p kaggle-output
+```
+
 ## Monitoring with Weights & Biases
 
 All training configs log to W&B, in one project for every run, so they can be

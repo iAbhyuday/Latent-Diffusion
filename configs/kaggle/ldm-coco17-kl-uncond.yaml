@@ -1,0 +1,19 @@
+# Stage 2 test run on Kaggle T4 x2: unconditional latent diffusion on the
+# latents encoded by configs/kaggle/encode-coco17-{train,val}.yaml.
+#   !python main.py fit -c configs/kaggle/ldm-coco17-kl-uncond.yaml
+base: [../ldm/coco17-kl-uncond.yaml, _t4x2.yaml]
+name: kaggle-ldm-coco17-kl-uncond
+
+data:
+  params:
+    batch_size: 64             # per GPU: effective 128, as lr 1e-4 assumes
+
+trainer:
+  max_epochs: 20               # 40k latents / 128 = ~310 steps per epoch
+
+callbacks:
+  samples:
+    params: {every_n_epochs: 2}
+
+logger:
+  params: {tags: [coco17, ldm, uncond, kaggle]}
