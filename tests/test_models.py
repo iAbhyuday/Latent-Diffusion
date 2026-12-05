@@ -229,3 +229,16 @@ def test_logged_generator_loss_matches_discriminator_logits():
     _, trainer = _fit(tiny_vae_cfg(disc_start=0), epochs=1)
     m = trainer.callback_metrics
     assert torch.allclose(m["g_loss_step"], -m["logits_fake"], atol=1e-5)
+
+
+def test_attention_projection_gets_contiguous_input():
+    """proj_out must see a standard (contiguous) tensor: a channels-last view
+    makes its weight gradient channels-last on GPU, which DDP then re-lays out
+    every step ("Grad strides do not match bucket view strides")."""
+    from latent_diffusion.modules import AttnBlock
+
+    blk = AttnBlock(64)
+    seen = {}
+    blk.proj_out.register_forward_pre_hook(lambda mod, args: seen.update(contiguous=args[0].is_contiguous()))
+    blk(torch.randn(2, 64, 8, 8))
+    assert seen["contiguous"] is True

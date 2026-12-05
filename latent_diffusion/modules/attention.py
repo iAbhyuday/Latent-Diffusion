@@ -36,8 +36,11 @@ class AttnBlock(nn.Module):
         q, k, v = qkv.chunk(3, -1)
         scale = c**-0.5
         attn_score = softmax((q@k.permute((0, 2, 1)))*scale, dim=-1)
-        # (b, h*w, c) -> (b, c, h, w)
-        attn = rearrange(attn_score@v, "b (h w) c -> b c h w", h=h, w=w)
+        # (b, h*w, c) -> (b, c, h, w). rearrange returns a channels-last *view*;
+        # make it contiguous so proj_out's weight gradient has the standard
+        # layout DDP's gradient buckets expect (otherwise DDP re-lays it out
+        # every step: "Grad strides do not match bucket view strides").
+        attn = rearrange(attn_score@v, "b (h w) c -> b c h w", h=h, w=w).contiguous()
         attn = self.proj_out(attn)
         return attn_score, x + attn
 
