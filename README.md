@@ -5,9 +5,7 @@ Latent diffusion in two stages, trained with PyTorch Lightning:
 1. **Autoencoder (stage 1):** a KL-VAE with a PatchGAN discriminator, or a
    VQ-VAE, that compresses images into small latents.
 2. **Latent diffusion (stage 2):** a `diffusers` U-Net trained to generate
-   those latents, unconditionally or from text prompts (frozen CLIP text
-   encoder, classifier-free guidance), decoded back to images by the frozen
-   autoencoder.
+   those latents, decoded back to images by the frozen autoencoder.
 
 Training and inference are **driven entirely by YAML configs**. Code changes
 are only needed to add a new kind of component (a new model, dataset, loss,
@@ -49,7 +47,6 @@ Quick pipeline checks (CPU, seconds, random data, no dataset needed):
 ```bash
 python main.py fit -c configs/debug/tiny-vq.yaml     # stage 1
 python main.py fit -c configs/debug/tiny-ldm.yaml    # stage 2
-python main.py fit -c configs/debug/tiny-ldm-text.yaml   # stage 2, text-conditioned (toy text encoder)
 ```
 
 On a Mac, add `--set trainer.accelerator=mps` to train on the Apple GPU
@@ -66,7 +63,6 @@ On a Mac, add `--set trainer.accelerator=mps` to train on the Apple GPU
 | `configs/coco17-vq-8x8.yaml` | earlier VQ-VAE variant | COCO-17 |
 | `configs/cifar10-vq.yaml` | VQ-VAE (EMA codebook), 32px | CIFAR-10 |
 | `configs/ldm/coco17-kl-uncond.yaml` | stage 2: unconditional latent diffusion (64M U-Net) | COCO-17 latents of `coco17-kl` |
-| `configs/ldm/coco17-kl-text.yaml` | stage 2: caption-conditioned (101M U-Net + frozen CLIP ViT-L/14) | COCO-17 latents + captions |
 | `configs/debug/*.yaml` | tiny versions for smoke tests | random images / latents |
 | `configs/inference/*.yaml` | reconstruct / encode / decode / sample | image folder, latent shards or noise |
 
@@ -149,44 +145,6 @@ Every config writes a rolling `checkpoints/last.ckpt` each epoch. For
 mid-epoch saves on preemptible instances, set
 `callbacks.last_checkpoint.params.every_n_train_steps`. COCO is read straight
 from the `train2017/` and `val2017/` image folders (annotations not needed).
-
-### Kaggle (GPU T4 x2)
-
-`configs/kaggle/` holds test-scale versions of both stages for Kaggle's two
-16 GB T4s:
-- **Multi-GPU:** DDP across both GPUs, with `16-mixed` precision (T4s have no
-  bf16).
-- **Batch sizes:** per GPU, chosen so the effective batch matches what each
-  config's learning rate assumes.
-- **Scale:** a 20k-image COCO subset.
-
-They layer `_t4x2.yaml` (hardware) and `_paths.yaml` (Kaggle paths) on top of
-the regular configs with `base: [..., _t4x2.yaml]`.
-
-| Config | Runs |
-|---|---|
-| `kaggle/coco17-kl.yaml` | stage 1, 5 epochs, GAN from step 1000 |
-| `kaggle/encode-coco17-{train,val}.yaml` | latents for stage 2 (train with flips) |
-| `kaggle/ldm-coco17-kl-uncond.yaml` | stage 2, unconditional, 20 epochs |
-| `kaggle/ldm-coco17-kl-text.yaml` | stage 2, captions + CLIP, 20 epochs |
-
-`kaggle/latent-diffusion-t4x2.ipynb` runs everything in order:
-1. 2-GPU smoke tests of every tiny model.
-2. Stage 1, then reconstructions.
-3. Encoding.
-4. Both stage-2 models, each followed by sampling.
-
-It reads `WANDB_API_KEY`, `HF_TOKEN` and `HF_REPO_ID` from Kaggle Secrets when
-present. To push and run it from your machine with the Kaggle CLI:
-
-```bash
-uv tool install --with six kaggle   # kaggle 2.2.5 forgets to declare `six`
-# create an API token at kaggle.com/settings -> ~/.kaggle/kaggle.json (chmod 600)
-# set "id" in kaggle/kernel-metadata.json to <your-username>/latent-diffusion-t4x2
-kaggle kernels push -p kaggle      # requests GPU T4 x2 (machine_shape: NvidiaTeslaT4) + COCO dataset
-kaggle kernels status <your-username>/latent-diffusion-t4x2
-kaggle kernels output <your-username>/latent-diffusion-t4x2 -p kaggle-output
-```
 
 ## Monitoring with Weights & Biases
 
@@ -319,33 +277,6 @@ python main.py infer -c configs/inference/sample.yaml --set inference.checkpoint
 - **Options:** `prediction_type: v_prediction` and Min-SNR weighting
   (`snr_gamma`) are config switches.
 
-### Text-to-image (captions + classifier-free guidance)
-
-`configs/ldm/coco17-kl-text.yaml` inherits the unconditional config and adds:
-- **U-Net:** swaps in a `UNet2DConditionModel` that cross-attends to the
-  token embeddings of a frozen CLIP ViT-L/14. The first use downloads about
-  1.7 GB, then it's cached. Like the autoencoder, CLIP is kept out of
-  checkpoints.
-- **Data:** `CaptionedLatents` pairs each latent (flipped copies included)
-  with one of its ~5 COCO captions, chosen at random each time in training
-  and always the first in validation.
-- **Caption dropout:** `cond_drop_prob: 0.1` replaces 10% of captions with
-  the empty prompt, so one model learns both conditional and unconditional
-  denoising.
-- **Guided sampling:** sampling mixes the two predictions,
-  `uncond + guidance_scale × (cond − uncond)`. Higher scales follow the
-  prompt more closely but lose variety; 3–7 is a good range to try.
-
-```bash
-python main.py fit -c configs/ldm/coco17-kl-text.yaml
-python main.py infer -c configs/inference/sample.yaml --set inference.checkpoint=runs/ldm-coco17-kl-text/checkpoints/last.ckpt \
-    'inference.prompts=[a cat sleeping on a couch, a red bus on a city street]' inference.images_per_prompt=4 inference.guidance_scale=5
-```
-
-`inference.prompts` can also be a text file with one prompt per line.
-`prompts.json` in the output folder maps each image to its prompt. The W&B
-sample grid (`val/samples`) uses fixed prompts, captioned under each image.
-
 ## Inference
 
 `main.py fit` stores the resolved config inside every checkpoint, so a
@@ -357,7 +288,7 @@ and the value range all come from it.
 | `reconstruct` | image folder | `input\|reconstruction` PNGs + `metrics.json` (L1, MSE, PSNR) |
 | `encode` | image folder | `latents_00000.pt` shards (`{"latents", "names"}`) + `meta.json` (shape, mean/std, suggested scale factor, checkpoint sha256) |
 | `decode` | latent shards | PNGs named after the source images |
-| `sample` | a diffusion checkpoint (+ prompts for text models) | generated PNGs (+ `prompts.json`; latent shards with `save_latents: true`) |
+| `sample` | a diffusion checkpoint | generated PNGs (+ latent shards with `save_latents: true`) |
 
 For the KL-VAE, `encode_kwargs: {sample: true}` uses posterior samples
 instead of means.
@@ -388,6 +319,6 @@ pytest tests/
 | `tests/test_models.py` | quantizers, VAE losses, gradient accumulation, EMA |
 | `tests/test_pipeline.py` | training the debug autoencoders, then reconstruct / encode / decode |
 | `tests/test_hub_logging.py` | Hub upload (with a fake Hub client), `hf://` paths, resuming the logger run |
-| `tests/test_ldm.py` | stage 2: training targets, Min-SNR, the latent hash check, sampling, caption data, caption dropout, the guidance formula, the CLIP wrapper (tiny test model; skipped offline), and end-to-end runs for both the unconditional and text models |
+| `tests/test_ldm.py` | stage 2: training targets, Min-SNR, the latent hash check, sampling, and stage 1 → encode → train → sample → decode end to end |
 
 All tests run on CPU with tiny models.
