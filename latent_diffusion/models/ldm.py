@@ -36,10 +36,18 @@ class LatentDiffusion(pl.LightningModule):
             checkpoints. Pin it (``hf://owner/repo@<revision>/...`` or a fixed
             file) so it always matches the latents.
         latent_meta: path to the latent shards' ``meta.json``. At fit time it
-            sets ``scale_factor`` (1 / latent std) and the model refuses to
+            sets ``shift_factor`` and ``scale_factor`` and the model refuses to
             train if its ``checkpoint_sha256`` differs from ``first_stage``'s.
         scale_factor: explicit scale factor; overrides ``latent_meta``.
             Stored in checkpoints, so inference needs neither.
+        shift_factor: explicit per-channel latent mean (a number or one value
+            per channel); overrides ``latent_meta``. The U-Net works on
+            ``(latents - shift_factor) * scale_factor``: diffusion assumes
+            roughly zero-mean data, and a weak-KL autoencoder's latents are
+            often off-centre. Stored in checkpoints.
+        center_latents: read the per-channel shift (and the matching scale)
+            from ``latent_meta``. False: scale only, no shift (the original
+            LDM convention).
         snr_gamma: Min-SNR loss weighting (Hang et al., 2023); null disables.
         num_inference_steps: default number of sampling steps.
         val_timesteps: fixed timesteps at which validation loss is measured;
@@ -66,6 +74,8 @@ class LatentDiffusion(pl.LightningModule):
         first_stage: dict = None,
         latent_meta: str = None,
         scale_factor: float = None,
+        shift_factor=None,
+        center_latents: bool = True,
         snr_gamma: float = None,
         num_inference_steps: int = 50,
         val_timesteps: tuple = (100, 500, 900),
@@ -93,6 +103,13 @@ class LatentDiffusion(pl.LightningModule):
         # Saved in checkpoints; NaN until fixed by `scale_factor` or `latent_meta`
         self.register_buffer("scale_factor", torch.tensor(float("nan") if scale_factor is None
                                                           else float(scale_factor)))
+        # Per-channel latent mean, subtracted before scaling (zeros = no shift)
+        channels = self.unet.config.in_channels
+        self.register_buffer("shift_factor", self._channel_vector(0.0 if shift_factor is None else shift_factor,
+                                                                  channels))
+        self.center_latents = bool(center_latents)
+        # Checkpoints from before shift_factor existed load with no shift
+        self.register_load_state_dict_pre_hook(LatentDiffusion._add_missing_shift)
         # The frozen autoencoder is not a registered submodule: it is not
         # trained, not averaged by EMA, and not saved in this model's checkpoints.
         object.__setattr__(self, "_first_stage", None)
@@ -143,10 +160,33 @@ class LatentDiffusion(pl.LightningModule):
         h, w = (size, size) if isinstance(size, int) else tuple(size)
         return cfg.in_channels, h, w
 
+    @staticmethod
+    def _channel_vector(value, channels: int) -> torch.Tensor:
+        vec = torch.as_tensor(value, dtype=torch.float32).flatten()
+        if vec.numel() == 1:
+            vec = vec.repeat(channels)
+        if vec.numel() != channels:
+            raise ValueError(f"shift_factor has {vec.numel()} values for {channels} latent channels")
+        return vec.clone()
+
+    @staticmethod
+    def _add_missing_shift(module, state_dict, prefix, *args):
+        state_dict.setdefault(prefix + "shift_factor", torch.zeros_like(module.shift_factor))
+
     def _scale(self) -> torch.Tensor:
         if torch.isnan(self.scale_factor):
             raise RuntimeError("scale_factor is unknown: set model.params.scale_factor or latent_meta")
         return self.scale_factor
+
+    def to_model_space(self, latents):
+        """Autoencoder latents -> the centred, scaled space the U-Net works in."""
+        shift = self.shift_factor.to(latents).view(1, -1, 1, 1)
+        return (latents - shift) * self._scale().to(latents)
+
+    def from_model_space(self, x):
+        """Inverse of `to_model_space`: U-Net space -> autoencoder latents."""
+        shift = self.shift_factor.to(x).view(1, -1, 1, 1)
+        return x / self._scale().to(x) + shift
 
     def _read_latent_meta(self):
         if not self.latent_meta:
@@ -155,12 +195,24 @@ class LatentDiffusion(pl.LightningModule):
             raise FileNotFoundError(f"latent_meta {self.latent_meta!r} not found (run the encode task first)")
         with open(self.latent_meta, encoding="utf-8") as f:
             meta = json.load(f)
+        centred = self.center_latents and self.hparams.shift_factor is None
+        if centred and meta.get("suggested_shift_factor") is None:
+            rank_zero_warn(f"{self.latent_meta} has no per-channel statistics (old encode run): "
+                           "training on uncentred latents; re-encode to centre them")
+            centred = False
+        if centred:
+            self.shift_factor.copy_(self._channel_vector(meta["suggested_shift_factor"], self.shift_factor.numel()))
         if self.hparams.scale_factor is None:
-            scale = meta.get("suggested_scale_factor")
+            # A shifted model needs the spread around the channel means
+            shifted = centred or self.hparams.shift_factor is not None
+            key = ("suggested_centered_scale_factor"
+                   if shifted and meta.get("suggested_centered_scale_factor") else "suggested_scale_factor")
+            scale = meta.get(key)
             if not scale:
-                raise ValueError(f"{self.latent_meta} has no suggested_scale_factor")
+                raise ValueError(f"{self.latent_meta} has no {key}")
             self.scale_factor.fill_(float(scale))
-        rank_zero_info(f"latent scale_factor = {float(self.scale_factor):.5f}")
+        shift = ", ".join(f"{v:.3f}" for v in self.shift_factor.tolist())
+        rank_zero_info(f"latent scale_factor = {float(self.scale_factor):.5f}, shift_factor = [{shift}]")
 
         if self.first_stage_config:
             expected = meta.get("checkpoint_sha256")
@@ -234,7 +286,7 @@ class LatentDiffusion(pl.LightningModule):
 
     def diffusion_loss(self, latents, noise, t, cond=None):
         """Per-sample loss at timesteps ``t``."""
-        z0 = latents * self._scale()
+        z0 = self.to_model_space(latents)
         noisy = self.noise_scheduler.add_noise(z0, noise, t)
         pred = self.denoise(noisy, t, cond)
         loss = F.mse_loss(pred.float(), self._target(z0, noise, t).float(), reduction="none")
@@ -315,7 +367,7 @@ class LatentDiffusion(pl.LightningModule):
             else:
                 out = self.denoise(model_in, t_batch, cond)
             x = sampler.step(out, t, x, eta=eta, generator=generator).prev_sample
-        return x / self._scale()
+        return self.from_model_space(x)
 
     # ---- optimization ----------------------------------------------------------
     def configure_optimizers(self):

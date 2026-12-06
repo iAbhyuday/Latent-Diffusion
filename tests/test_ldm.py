@@ -83,6 +83,51 @@ def test_scale_factor_and_checkpoint_hash_check(tmp_path):
         tiny_ldm(scale_factor=None).sample(1, steps=1)
 
 
+def test_latents_are_centred_per_channel_from_meta(tmp_path):
+    shift = [float(c) for c in range(8)]
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"suggested_scale_factor": 0.1, "suggested_centered_scale_factor": 0.5,
+                                "suggested_shift_factor": shift}))
+
+    model = tiny_ldm(scale_factor=None, latent_meta=str(meta))
+    model.setup("fit")
+    assert model.shift_factor.tolist() == shift and float(model.scale_factor) == 0.5
+    latents = torch.randn(2, 8, 16, 16) + torch.tensor(shift).view(1, 8, 1, 1)
+    z = model.to_model_space(latents)
+    assert torch.allclose(z.mean(dim=(0, 2, 3)), torch.zeros(8), atol=0.15)   # centred
+    assert torch.allclose(model.from_model_space(z), latents, atol=1e-5)       # exact inverse
+
+    # Sampling undoes the shift: the U-Net's output space is centred
+    sampled = model.eval().sample(2, generator=torch.Generator().manual_seed(0), steps=2)
+    model.shift_factor.zero_()
+    unshifted = model.sample(2, generator=torch.Generator().manual_seed(0), steps=2)
+    assert torch.allclose(sampled - unshifted, torch.tensor(shift).view(1, 8, 1, 1).expand_as(sampled), atol=1e-4)
+
+    plain = tiny_ldm(scale_factor=None, latent_meta=str(meta), center_latents=False)
+    plain.setup("fit")
+    assert plain.shift_factor.abs().sum() == 0 and float(plain.scale_factor) == pytest.approx(0.1)
+
+    explicit = tiny_ldm(scale_factor=None, latent_meta=str(meta), shift_factor=2.0)
+    explicit.setup("fit")
+    assert explicit.shift_factor.tolist() == [2.0] * 8 and float(explicit.scale_factor) == 0.5
+
+    with pytest.raises(ValueError, match="3 values for 8"):
+        tiny_ldm(shift_factor=[1.0, 2.0, 3.0])
+
+
+def test_old_meta_and_old_checkpoints_still_work(tmp_path):
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"suggested_scale_factor": 0.25}))   # encoded before per-channel stats
+    model = tiny_ldm(scale_factor=None, latent_meta=str(meta))
+    model.setup("fit")
+    assert model.shift_factor.abs().sum() == 0 and float(model.scale_factor) == 0.25
+
+    old_state = {k: v for k, v in model.state_dict().items() if k != "shift_factor"}
+    fresh = tiny_ldm(shift_factor=5.0)
+    fresh.load_state_dict(old_state)                                # strict: no missing-key error
+    assert fresh.shift_factor.abs().sum() == 0
+
+
 def test_end_to_end_encode_train_sample_decode(tmp_path, monkeypatch):
     monkeypatch.setenv("OUTPUT_ROOT", str(tmp_path / "runs"))
     # 1. stage 1: tiny VQ-VAE (latents 4 x 16 x 16)
@@ -100,6 +145,16 @@ def test_end_to_end_encode_train_sample_decode(tmp_path, monkeypatch):
     assert meta["num_latents"] == 12 and meta["flip"] is True
     assert meta["checkpoint_sha256"] == checkpoint_sha256(vq_ckpt)
     assert meta["model_target"] == "latent_diffusion.models.VQVAE"
+    all_latents = torch.cat([torch.load(p, weights_only=False)["latents"].float()
+                             for p in sorted(glob.glob(str(lat / "*.pt")))])
+    ch_mean = all_latents.mean(dim=(0, 2, 3))
+    assert torch.allclose(torch.tensor(meta["suggested_shift_factor"]), ch_mean, atol=1e-4)
+    assert torch.allclose(torch.tensor(meta["latent_channel_std"]),
+                          all_latents.transpose(0, 1).flatten(1).std(1, unbiased=False), atol=1e-4)
+    assert meta["latent_mean"] == pytest.approx(all_latents.mean().item(), abs=1e-4)
+    assert meta["latent_std"] == pytest.approx(all_latents.std(unbiased=False).item(), abs=1e-4)
+    centred_std = (all_latents - ch_mean.view(1, -1, 1, 1)).std(unbiased=False).item()
+    assert meta["suggested_centered_scale_factor"] == pytest.approx(1 / centred_std, rel=1e-4)
     names = sum((torch.load(p, weights_only=False)["names"] for p in sorted(glob.glob(str(lat / "*.pt")))), [])
     assert sum(n.endswith("__flip") for n in names) == 6
 
@@ -115,8 +170,11 @@ def test_end_to_end_encode_train_sample_decode(tmp_path, monkeypatch):
                "params: {num_images: 2, steps: 2}}"])
     ldm_ckpt = str(tmp_path / "runs" / "debug-tiny-ldm" / "checkpoints" / "last.ckpt")
     state = torch.load(ldm_ckpt, map_location="cpu", weights_only=False)
-    assert all(k.startswith("unet.") or k == "scale_factor" for k in state["state_dict"])   # no first stage
-    assert abs(float(state["state_dict"]["scale_factor"]) - meta["suggested_scale_factor"]) < 1e-5
+    assert all(k.startswith("unet.") or k in ("scale_factor", "shift_factor")
+               for k in state["state_dict"])                                               # no first stage
+    sd = state["state_dict"]
+    assert float(sd["scale_factor"]) == pytest.approx(meta["suggested_centered_scale_factor"], rel=1e-5)
+    assert torch.allclose(sd["shift_factor"], torch.tensor(meta["suggested_shift_factor"]))
 
     # 4. sample from the checkpoint alone, then decode the sampled latents
     out = tmp_path / "samples"
@@ -231,7 +289,8 @@ def test_text_end_to_end_train_and_prompted_sampling(tmp_path, monkeypatch):
                "params: {steps: 2, prompts: [a red bus, a cat on a couch]}}"])
     ldm_ckpt = str(tmp_path / "runs" / "debug-tiny-ldm-text" / "checkpoints" / "last.ckpt")
     state = torch.load(ldm_ckpt, map_location="cpu", weights_only=False)
-    assert all(k.startswith("unet.") or k == "scale_factor" for k in state["state_dict"])  # no text encoder
+    assert all(k.startswith("unet.") or k in ("scale_factor", "shift_factor")
+               for k in state["state_dict"])                                               # no text encoder
 
     prompts_file = tmp_path / "prompts.txt"
     prompts_file.write_text("a red bus\n\na cat on a couch\n")

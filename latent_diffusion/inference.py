@@ -220,7 +220,9 @@ def _encode(model, loader, names, out_dir, icfg, value_range, device, model_targ
     encode_kwargs = icfg.get("encode_kwargs") or {}
     dtype = getattr(torch, icfg.get("latent_dtype", "float32"))
     writer = _ShardWriter(out_dir, icfg.get("shard_size", 4096), dtype)
-    count, total, total_sq, shape = 0, 0.0, 0.0, None
+    count, shape = 0, None
+    # Per-channel sums in float64: millions of values, so fp32 sums drift
+    ch_sum = ch_sq = None
 
     flip = bool(icfg.get("flip", False))
     for images, indices in loader:
@@ -232,15 +234,22 @@ def _encode(model, loader, names, out_dir, icfg, value_range, device, model_targ
         for imgs, vnames in variants:
             z = model.encode_latents(imgs, **encode_kwargs).float().cpu()
             shape = list(z.shape[1:])
-            total += z.sum().item()
-            total_sq += (z ** 2).sum().item()
+            zd = z.double().transpose(0, 1).flatten(1)      # (channels, values)
+            ch_sum = zd.sum(1) if ch_sum is None else ch_sum + zd.sum(1)
+            ch_sq = (zd ** 2).sum(1) if ch_sq is None else ch_sq + (zd ** 2).sum(1)
             count += len(z)
             writer.add(z, vnames)
     writer.flush()
 
-    n = max(count * math.prod(shape or [1]), 1)
-    mean = total / n
-    std = math.sqrt(max(total_sq / n - mean ** 2, 0.0))
+    if ch_sum is None:
+        raise ValueError("encode: the input dataset is empty")
+    per_channel = max(count * math.prod(shape[1:]), 1)
+    ch_mean = ch_sum / per_channel
+    ch_var = (ch_sq / per_channel - ch_mean ** 2).clamp_min(0.0)
+    mean = float(ch_mean.mean())                                    # all values
+    std = math.sqrt(max(float((ch_var + ch_mean ** 2).mean()) - mean ** 2, 0.0))
+    # Spread left after subtracting each channel's mean (pooled over channels)
+    centered_std = math.sqrt(float(ch_var.mean()))
     meta = {
         "num_latents": count,
         "latent_shape": shape,
@@ -249,6 +258,11 @@ def _encode(model, loader, names, out_dir, icfg, value_range, device, model_targ
         "latent_mean": mean,
         "latent_std": std,
         "suggested_scale_factor": 1.0 / std if std > 0 else None,
+        # Stage 2 centres latents per channel, then scales: (z - shift) * scale
+        "latent_channel_mean": ch_mean.tolist(),
+        "latent_channel_std": ch_var.sqrt().tolist(),
+        "suggested_shift_factor": ch_mean.tolist(),
+        "suggested_centered_scale_factor": 1.0 / centered_std if centered_std > 0 else None,
         "flip": flip,
         "encode_kwargs": encode_kwargs,
         "value_range": list(value_range),

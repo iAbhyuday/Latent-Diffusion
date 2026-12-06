@@ -408,6 +408,10 @@ class VAE(pl.LightningModule):
             self.log("logits_fake", dis_fake.mean().detach(), on_step=True, on_epoch=False)
 
         self.log("lr", g_opt.param_groups[0]["lr"], on_step=True, prog_bar=True, on_epoch=False)
+        # Generator optimizer steps so far: what disc_start counts. W&B's x-axis
+        # (trainer/global_step) counts batches per GPU instead.
+        self.log("generator_step", float(self._generator_steps(batch_idx)), on_step=True, on_epoch=False)
+        self.log("gan_active", float(use_disc), on_step=True, on_epoch=False)
         self.log("logvar", self.logvar.detach(), on_step=True, on_epoch=False, logger=True)
         self.log("mu", mean, on_step=True, prog_bar=True, on_epoch=False, logger=True)
         self.log("std", std, on_step=True, prog_bar=True, on_epoch=False, logger=True)
