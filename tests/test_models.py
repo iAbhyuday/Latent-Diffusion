@@ -316,3 +316,39 @@ def test_persistent_nonfinite_loss_stops_training():
                          enable_model_summary=False, num_sanity_val_steps=0)
     with pytest.raises(FloatingPointError, match="3 micro-batches in a row"):
         trainer.fit(model, datamodule=data)
+
+
+def test_ema_updates_once_per_optimizer_step_with_warmup():
+    from types import SimpleNamespace
+    from latent_diffusion.callbacks import EMA
+
+    module = torch.nn.Linear(1, 1, bias=False)
+    trainer = SimpleNamespace(global_step=0)
+    ema = EMA(decay=0.9)
+    ema.on_train_start(trainer, module)
+    for global_step in [1, 1, 2, 2, 2, 3]:      # batches; repeats = accumulation or skipped steps
+        trainer.global_step = global_step
+        with torch.no_grad():
+            module.weight.add_(1.0)
+        ema.on_train_batch_end(trainer, module, None, None, 0)
+    assert ema.num_updates == 3
+    assert [round(EMA(decay=0.9999).current_decay(), 4)] == [0.1]           # n = 0: (1+0)/(10+0)
+    ema.num_updates = 10**6
+    assert ema.current_decay() == 0.9                                       # capped at decay
+    assert EMA(decay=0.9, warmup=False).current_decay() == 0.9
+
+    # A checkpoint saved before num_updates existed resumes as warmed up
+    old = EMA(decay=0.9999)
+    old.load_state_dict({"decay": 0.9999, "ema_state": {"weight": torch.zeros(1, 1)}})
+    assert old.current_decay() == 0.9999
+    roundtrip = EMA()
+    roundtrip.load_state_dict(ema.state_dict())
+    assert roundtrip.num_updates == ema.num_updates
+
+
+def test_vae_logs_generator_step_and_gan_phase():
+    pytest.importorskip("lpips")
+    # 4 batches/epoch, grad_acc 2 -> 2 generator steps per epoch; GAN once > 1 step was taken
+    model, trainer = _fit(tiny_vae_cfg(grad_acc_steps=2, disc_start=1), epochs=2)
+    assert trainer.callback_metrics["generator_step"].item() == 3          # epoch 1, batch 3: 2 + 3 // 2
+    assert trainer.callback_metrics["gan_active"].item() == 1.0

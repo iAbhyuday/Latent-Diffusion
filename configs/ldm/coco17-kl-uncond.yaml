@@ -38,7 +38,7 @@ model:
     first_stage:
       checkpoint: ${first_stage_checkpoint}
       use_ema: true
-    latent_meta: ${latents_dir}/train/meta.json   # scale factor + checkpoint hash
+    latent_meta: ${latents_dir}/train/meta.json   # per-channel shift, scale factor, checkpoint hash
     snr_gamma: 5.0                 # Min-SNR loss weighting; null disables
     num_inference_steps: 50
     optimizer:

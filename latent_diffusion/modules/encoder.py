@@ -2,7 +2,6 @@ import torch
 from torch import nn
 from .resblock import ResBlock
 from .attention import AttnBlock
-# from .attention import LinearAttention as AttnBlock
 
 class Encoder(nn.Module):
     """

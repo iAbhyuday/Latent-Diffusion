@@ -21,9 +21,18 @@ class EMA(pl.Callback):
     uses them by default (``inference.use_ema``), and validation (hence
     "best" checkpoint selection) runs on them, so both see the same model.
 
+    The average is updated once per optimizer step, not per batch: with
+    gradient accumulation (or a skipped non-finite step) the weights do not
+    change between batches, and averaging the same weights twice would make
+    the effective decay depend on ``grad_acc_steps``.
+
     Args:
         decay: EMA decay per update.
         update_every: update once every N optimizer steps.
+        warmup: ramp the decay up as ``min(decay, (1 + n) / (10 + n))`` after
+            n updates, so the average does not stay anchored to the initial
+            weights in short runs (with 0.9999 and no warmup, ~73% of the
+            average is still the initial weights after 3k updates).
         include: substrings; if given, only parameters whose name contains one
             of them are averaged. Default: every trainable parameter.
         exclude: substrings of parameter names never averaged (the
@@ -31,10 +40,14 @@ class EMA(pl.Callback):
     """
 
     def __init__(self, decay: float = 0.9999, update_every: int = 1,
-                 include: tuple = None, exclude: tuple = ("discriminator",)):
+                 include: tuple = None, exclude: tuple = ("discriminator",), warmup: bool = True):
         super().__init__()
         self.decay = decay
-        self.update_every = update_every
+        self.update_every = max(int(update_every), 1)
+        self.warmup = bool(warmup)
+        self.num_updates = 0
+        self._steps_seen = 0
+        self._last_global_step = None
         self.include = tuple(include) if include else None
         self.exclude = tuple(exclude or ())
         self.ema_state = {}
@@ -43,12 +56,25 @@ class EMA(pl.Callback):
     def state_dict(self):
         return {
             "decay": self.decay,
+            "num_updates": self.num_updates,
             "ema_state": {k: v.detach().cpu() for k, v in self.ema_state.items()},
         }
 
     def load_state_dict(self, state_dict):
         # Tensors are moved to the parameter's device on first use
         self.ema_state = dict(state_dict.get("ema_state", {}))
+        # Checkpoints from before num_updates was saved: treat as warmed up,
+        # so resuming does not reset the average towards the raw weights
+        self.num_updates = int(state_dict.get("num_updates", 10**9 if self.ema_state else 0))
+
+    def current_decay(self) -> float:
+        if not self.warmup:
+            return self.decay
+        n = self.num_updates
+        return min(self.decay, (1 + n) / (10 + n))
+
+    def on_train_start(self, trainer, pl_module):
+        self._last_global_step = trainer.global_step
 
     def _tracked(self, pl_module):
         for name, param in pl_module.named_parameters():
@@ -59,8 +85,16 @@ class EMA(pl.Callback):
 
     @torch.no_grad()
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
-        if (trainer.global_step + 1) % self.update_every != 0:
+        # trainer.global_step counts optimizer steps: unchanged means this
+        # batch only accumulated gradients (or its step was skipped)
+        if trainer.global_step == self._last_global_step:
             return
+        self._last_global_step = trainer.global_step
+        self._steps_seen += 1
+        if self._steps_seen % self.update_every != 0:
+            return
+        decay = self.current_decay()
+        self.num_updates += 1
         for name, param in self._tracked(pl_module):
             ema = self.ema_state.get(name)
             if ema is None:
@@ -68,7 +102,7 @@ class EMA(pl.Callback):
                 continue
             if ema.device != param.device:
                 ema = self.ema_state[name] = ema.to(param.device)
-            ema.mul_(self.decay).add_(param.detach(), alpha=1 - self.decay)
+            ema.mul_(decay).add_(param.detach(), alpha=1 - decay)
 
     def on_validation_start(self, trainer, pl_module):
         self.backup = {}
