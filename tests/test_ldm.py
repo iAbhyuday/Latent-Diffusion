@@ -258,11 +258,31 @@ def _write_faces_csv(path, ids):
     path.write_text("\n".join(rows) + "\n")
 
 
-def test_prepare_faces_captions_normalises_names_and_splits(tmp_path):
+def _write_faces_txt(folder, ids):
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in ids:
+        who = "man" if i % 2 else "woman"
+        (folder / f"{i}.txt").write_text(f"This {who} is smiling. \n\nThe {who}  has brown hair.\n")
+
+
+def test_prepare_faces_captions_from_txt_files(tmp_path):
+    script = _load_faces_script()
+    _write_faces_txt(tmp_path / "celeba-caption", [0, 1, 9, 10, 29000])
+    stats = script.convert(str(tmp_path / "out"), txt_dir=str(tmp_path / "celeba-caption"), val_start=29000)
+    assert stats == {"images": 5, "train": 4, "val": 1, "captions_per_image": [2, 2]}
+    captions = json.load(open(tmp_path / "out" / "captions.json"))
+    assert list(captions) == ["0", "1", "9", "10", "29000"]                 # numeric order
+    assert captions["9"] == ["This man is smiling.", "The man has brown hair."]   # blank lines dropped, spaces tidied
+    assert (tmp_path / "out" / "val.txt").read_text().split() == ["29000"]
+    with pytest.raises(ValueError, match="exactly one"):
+        script.convert(str(tmp_path / "out"))
+
+
+def test_prepare_faces_captions_from_csv(tmp_path):
     script = _load_faces_script()
     _write_faces_csv(tmp_path / "caps.csv", [0, 1, 9, 10, 29000, 29001])
-    stats = script.convert(str(tmp_path / "caps.csv"), str(tmp_path / "out"), val_start=29000)
-    assert stats == {"images": 6, "train": 4, "val": 2}
+    stats = script.convert(str(tmp_path / "out"), csv_path=str(tmp_path / "caps.csv"), val_start=29000)
+    assert stats == {"images": 6, "train": 4, "val": 2, "captions_per_image": [1, 1]}
     captions = json.load(open(tmp_path / "out" / "captions.json"))
     assert list(captions) == ["0", "1", "9", "10", "29000", "29001"]       # 00009.jpg -> "9", numeric order
     assert captions["9"] == ["male, small nose, smiling"]                   # lower case, spaced, no full stop
@@ -305,9 +325,9 @@ def test_faces_style_end_to_end(tmp_path, monkeypatch):
     for i in range(8):
         pixels = (torch.rand(40, 40, 3, generator=gen) * 255).to(torch.uint8).numpy()
         Image.fromarray(pixels).save(faces / f"{i}.jpg")
-    _write_faces_csv(tmp_path / "caps.csv", range(8))
+    _write_faces_txt(tmp_path / "celeba-caption", range(8))
     prep = tmp_path / "prep"
-    _load_faces_script().convert(str(tmp_path / "caps.csv"), str(prep), val_start=6)
+    _load_faces_script().convert(str(prep), txt_dir=str(tmp_path / "celeba-caption"), val_start=6)
 
     main.main(["fit", "-c", TINY_VQ])                                       # 4 x 16 x 16 latents
     vq_ckpt = str(tmp_path / "runs" / "debug-tiny-vq" / "checkpoints" / "last.ckpt")
@@ -333,13 +353,13 @@ def test_faces_style_end_to_end(tmp_path, monkeypatch):
                f"data.params.train={captioned('train', True)}", f"data.params.validation={captioned('val', False)}",
                "data.params.batch_size=4",
                "callbacks.samples={target: latent_diffusion.callbacks.SampleImages, "
-               "params: {steps: 2, prompts: [male, female]}}"])
+               "params: {steps: 2, prompts: [This man is smiling., This woman is smiling.]}}"])
     ldm_ckpt = str(tmp_path / "runs" / "debug-tiny-ldm-text" / "checkpoints" / "last.ckpt")
     sd = torch.load(ldm_ckpt, map_location="cpu", weights_only=False)["state_dict"]
     assert torch.allclose(sd["shift_factor"], torch.tensor(meta["suggested_shift_factor"]))
 
     prompts = tmp_path / "prompts.txt"
-    prompts.write_text("female, small nose, smiling\nmale, small nose\n")    # commas: from a file
+    prompts.write_text("This woman is smiling, young.\nThe man has brown hair.\n")   # commas: from a file
     out = tmp_path / "samples"
     summary = run_inference({"inference": {"task": "sample", "checkpoint": ldm_ckpt, "output_dir": str(out),
                                            "device": "cpu", "prompts": str(prompts), "images_per_prompt": 2,

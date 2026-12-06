@@ -19,6 +19,7 @@ first_stage_checkpoint: ${env:FIRST_STAGE_CKPT,/kaggle/working/runs/kaggle-coco1
 # faces-t2i notebook finds the mount and sets FACES_ROOT)
 faces_root: ${env:FACES_ROOT,/kaggle/input/mm-celeba-hq-dataset/MM-CELEBA-HQ/images}
 # captions.json, train.txt, val.txt written by scripts/prepare_faces_captions.py
+# (from the dataset's MM-CELEBA-HQ/text/celeba-caption/<id>.txt files)
 faces_data: ${env:FACES_DATA,/kaggle/working/data/faces}
 faces_latents_dir: ${env:FACES_LATENTS_DIR,/kaggle/working/latents/faces-kl}
 # The faces stage 1: the fine-tuned autoencoder, or the COCO one if the

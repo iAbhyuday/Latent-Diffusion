@@ -1,9 +1,9 @@
 # Stage 2: text-to-face latent diffusion on MM-CelebA-HQ (128px faces ->
 # 8x16x16 latents), a ~27M-parameter U-Net with a frozen SigLIP text encoder
-# and classifier-free guidance. Captions are attribute lists
-# ("woman, smiling, blonde hair, wavy hair, young").
+# and classifier-free guidance. Captions: MM-CelebA-HQ's 10 sentences per face
+# ("This man is young and has brown hair, bags under eyes, and pointy nose.").
 #
-# 1. Captions + split:  python scripts/prepare_faces_captions.py --csv celeba-hq-captions.csv --out-dir $DATA_ROOT/faces
+# 1. Captions + split:  python scripts/prepare_faces_captions.py --txt-dir MM-CELEBA-HQ/text/celeba-caption --out-dir $DATA_ROOT/faces
 # 2. Encode train (with flips) and val with the faces stage 1, e.g. via the
 #    Kaggle configs configs/kaggle/encode-faces-{train,val}.yaml
 # 3. Train:             python main.py fit -c configs/ldm/faces-kl-text.yaml
@@ -67,7 +67,7 @@ data:
       params:
         root: "${faces_latents_dir}/train"
         captions_file: "${faces_data}/captions.json"
-        random_caption: true       # one caption per face in this dataset; kept for other caption files
+        random_caption: true       # one of the 10 captions per face, chosen each time
     validation:
       target: latent_diffusion.data.CaptionedLatents
       params:
@@ -89,15 +89,15 @@ callbacks:
     params:
       every_n_epochs: 2
       seed: 0
-      prompts:                     # in the training captions' attribute style
-        - woman, smiling, blonde hair, wavy hair, young
-        - man, beard, black hair, eyeglasses
-        - woman, black hair, straight hair, wearing lipstick, young
-        - man, bald, old, smiling
-        - woman, brown hair, wearing a hat, smiling
-        - man, mustache, brown hair, young
-        - woman, gray hair, old, eyeglasses
-        - man, blonde hair, smiling, clean-shaven, young
+      prompts:                     # in the style of the training captions
+        - This woman is smiling and has blond hair and wavy hair. She is young.
+        - This man has black hair and a goatee. He wears eyeglasses.
+        - She has black hair and straight hair. She wears lipstick. She is young.
+        - This man is bald and smiling.
+        - She is wearing a hat and has brown hair. She is smiling.
+        - This young man has brown hair and a mustache.
+        - This woman has gray hair and wears eyeglasses.
+        - The man has blond hair and no beard. He is smiling and young.
   reconstructions: null            # autoencoder-only callback
   hub:
     params: {repo_id: "${env:FACES_LDM_HF_REPO,null}"}   # its own repo, not the COCO run's
