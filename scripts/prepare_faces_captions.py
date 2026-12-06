@@ -22,6 +22,7 @@ import csv
 import glob
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 
 def _name(stem: str) -> str:
@@ -34,14 +35,21 @@ def clean_caption(text: str) -> str:
     return ", ".join(p for p in parts if p)
 
 
-def read_txt_dir(txt_dir: str) -> dict:
+def _read_lines(path: str):
+    with open(path, encoding="utf-8") as f:
+        lines = [" ".join(line.split()) for line in f]
+    return path, [line for line in lines if line]
+
+
+def read_txt_dir(txt_dir: str, workers: int = 32) -> dict:
+    """Read every ``<id>.txt``. Threads, because on network-mounted storage
+    (Kaggle datasets) each small file costs a round trip, not CPU time."""
+    paths = glob.glob(os.path.join(txt_dir, "*.txt"))
     captions = {}
-    for path in glob.glob(os.path.join(txt_dir, "*.txt")):
-        with open(path, encoding="utf-8") as f:
-            lines = [" ".join(line.split()) for line in f]
-        lines = [line for line in lines if line]
-        if lines:
-            captions[_name(os.path.splitext(os.path.basename(path))[0])] = lines
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for path, lines in pool.map(_read_lines, paths):
+            if lines:
+                captions[_name(os.path.splitext(os.path.basename(path))[0])] = lines
     return captions
 
 
