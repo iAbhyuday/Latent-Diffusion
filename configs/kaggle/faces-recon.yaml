@@ -1,0 +1,19 @@
+# Faces through the COCO stage-1 autoencoder: input|reconstruction PNGs and
+# metrics.json (PSNR, L1) on 64 val faces. Decides whether to fine-tune
+# stage 1 on faces (configs/kaggle/faces-kl.yaml) before encoding.
+#   !python main.py infer -c configs/kaggle/faces-recon.yaml
+base: [../inference/reconstruct.yaml, _paths.yaml]
+name: kaggle-faces-recon         # only used by the shared paths file
+
+inference:
+  checkpoint: ${first_stage_checkpoint}   # the COCO stage-1 checkpoint (FIRST_STAGE_CKPT)
+  output_dir: /kaggle/working/outputs/faces-recon
+  device: cuda
+  precision: 16
+
+input:
+  params:
+    root: ${faces_root}
+    names_file: ${faces_data}/val.txt
+    max_images: 64
+    draft_size: 256              # decode the 1024px JPEGs at 256px (resized to 128 anyway)

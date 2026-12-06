@@ -1,0 +1,21 @@
+# Encode the faces train split (with flips: 29k -> 58k latents) with the faces
+# stage 1, on one T4. meta.json gets the per-channel shift/scale for stage 2.
+#   !python main.py infer -c configs/kaggle/encode-faces-train.yaml
+base: [../inference/encode.yaml, _paths.yaml]
+name: kaggle-encode-faces        # only used by the shared paths file
+
+inference:
+  checkpoint: ${faces_first_stage_checkpoint}
+  output_dir: ${faces_latents_dir}/train
+  device: cuda
+  precision: 16
+  batch_size: 128
+  num_workers: 4
+  flip: true
+  latent_dtype: float16
+
+input:
+  params:
+    root: ${faces_root}
+    names_file: ${faces_data}/train.txt
+    draft_size: 256

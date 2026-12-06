@@ -1,0 +1,106 @@
+# Stage 2: text-to-face latent diffusion on MM-CelebA-HQ (128px faces ->
+# 8x16x16 latents), a ~27M-parameter U-Net with a frozen SigLIP text encoder
+# and classifier-free guidance. Captions are attribute lists
+# ("woman, smiling, blonde hair, wavy hair, young").
+#
+# 1. Captions + split:  python scripts/prepare_faces_captions.py --csv celeba-hq-captions.csv --out-dir $DATA_ROOT/faces
+# 2. Encode train (with flips) and val with the faces stage 1, e.g. via the
+#    Kaggle configs configs/kaggle/encode-faces-{train,val}.yaml
+# 3. Train:             python main.py fit -c configs/ldm/faces-kl-text.yaml
+base: ../_base/runtime.yaml   # paths, trainer defaults, checkpoints, W&B, Hub
+name: ldm-faces-kl-text
+faces_data: ${data_root}/faces
+faces_latents_dir: ${data_root}/latents/faces-kl
+# Must be the checkpoint the latents were encoded with (checked against meta.json)
+faces_first_stage_checkpoint: ${env:FACES_FIRST_STAGE_CKPT,./runs/faces-kl/checkpoints/last.ckpt}
+
+model:
+  target: latent_diffusion.models.LatentDiffusion
+  params:
+    unet:                          # 27.0M parameters
+      target: diffusers.UNet2DConditionModel
+      params:
+        sample_size: 16
+        in_channels: 8
+        out_channels: 8
+        layers_per_block: 2
+        block_out_channels: [64, 128, 256]
+        down_block_types: [DownBlock2D, CrossAttnDownBlock2D, CrossAttnDownBlock2D]   # cross-attention at 8x8 and 4x4
+        up_block_types: [CrossAttnUpBlock2D, CrossAttnUpBlock2D, UpBlock2D]
+        mid_block_type: UNetMidBlock2DCrossAttn
+        cross_attention_dim: 768   # = the text encoder's embed_dim
+        attention_head_dim: 8
+    noise_scheduler:               # Latent / Stable Diffusion settings
+      target: diffusers.DDPMScheduler
+      params:
+        num_train_timesteps: 1000
+        beta_schedule: scaled_linear
+        beta_start: 0.00085
+        beta_end: 0.012
+        prediction_type: epsilon
+    first_stage:
+      checkpoint: ${faces_first_stage_checkpoint}
+      use_ema: true
+    latent_meta: ${faces_latents_dir}/train/meta.json   # per-channel shift, scale factor, checkpoint hash
+    snr_gamma: 5.0
+    num_inference_steps: 50
+    conditioning:                  # frozen; first use downloads it (cached)
+      target: latent_diffusion.modules.FrozenSiglipTextEncoder
+      params: {version: google/siglip-base-patch16-224, max_length: 64}
+    cond_drop_prob: 0.1            # 10% empty captions: enables classifier-free guidance
+    guidance_scale: 5.0
+    optimizer:
+      target: torch.optim.AdamW
+      params: {lr: 1.0e-4, weight_decay: 0.01}
+    scheduler:
+      target: latent_diffusion.lr_schedulers.warmup_cosine
+      params: {warmup: 0.02, min_lr: 1.0e-6}
+
+data:
+  target: latent_diffusion.data.DataModule
+  params:
+    batch_size: 128
+    num_workers: 2                 # latents are held in memory; little loading work
+    persistent_workers: true
+    train:
+      target: latent_diffusion.data.CaptionedLatents
+      params:
+        root: "${faces_latents_dir}/train"
+        captions_file: "${faces_data}/captions.json"
+        random_caption: true       # one caption per face in this dataset; kept for other caption files
+    validation:
+      target: latent_diffusion.data.CaptionedLatents
+      params:
+        root: "${faces_latents_dir}/val"
+        captions_file: "${faces_data}/captions.json"
+        random_caption: false
+
+trainer:
+  max_epochs: 40                   # 58k latents / 128 = ~450 steps per epoch
+  precision: bf16-mixed
+  gradient_clip_val: 1.0
+
+callbacks:
+  ema:
+    target: latent_diffusion.callbacks.EMA
+    params: {decay: 0.9999}        # with warm-up, the effective window grows with the run
+  samples:                         # the same prompts every time (val/samples in W&B)
+    target: latent_diffusion.callbacks.SampleImages
+    params:
+      every_n_epochs: 2
+      seed: 0
+      prompts:                     # in the training captions' attribute style
+        - woman, smiling, blonde hair, wavy hair, young
+        - man, beard, black hair, eyeglasses
+        - woman, black hair, straight hair, wearing lipstick, young
+        - man, bald, old, smiling
+        - woman, brown hair, wearing a hat, smiling
+        - man, mustache, brown hair, young
+        - woman, gray hair, old, eyeglasses
+        - man, blonde hair, smiling, clean-shaven, young
+  reconstructions: null            # autoencoder-only callback
+  hub:
+    params: {repo_id: "${env:FACES_LDM_HF_REPO,null}"}   # its own repo, not the COCO run's
+
+logger:
+  params: {tags: [faces, ldm, text]}

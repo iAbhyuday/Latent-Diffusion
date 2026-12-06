@@ -28,21 +28,36 @@ class ImageFolder(Dataset):
         transform: callable applied to each PIL image.
         recursive: also read images in subfolders.
         max_images: keep only the first N images (handy for quick runs).
+        names_file: text file with one image name per line (the file path
+            relative to ``root``, without extension, e.g. ``123``); only those
+            images are kept. Splits one folder into train/val.
+        draft_size: decode JPEGs at reduced size when they are at least this
+            large (PIL draft mode: 2x/4x/8x downscaling inside the decoder).
+            Much faster for large photos that are resized down anyway; set it
+            to the training resolution or a bit above.
     """
 
     def __init__(self, root: str, transform=None, recursive: bool = False,
-                 max_images: int = None):
+                 max_images: int = None, names_file: str = None, draft_size: int = None):
         pattern = os.path.join(root, "**", "*") if recursive else os.path.join(root, "*")
         self.files = sorted(
             f for f in glob.glob(pattern, recursive=recursive)
             if f.lower().endswith(IMAGE_EXTENSIONS)
         )
+        if names_file is not None:
+            with open(names_file, encoding="utf-8") as f:
+                wanted = {line.strip() for line in f if line.strip()}
+            self.files = [f for f in self.files if os.path.splitext(os.path.relpath(f, root))[0] in wanted]
+            missing = len(wanted) - len(self.files)
+            if missing > 0:
+                print(f"ImageFolder: {missing} names in {names_file!r} have no image in {root!r}")
         if max_images is not None:
             self.files = self.files[:max_images]
         if not self.files:
             raise FileNotFoundError(f"no images found in {root!r}")
         self.root = root
         self.transform = transform
+        self.draft_size = draft_size
         self.names = [os.path.splitext(os.path.relpath(f, root))[0] for f in self.files]
 
     def __len__(self):
@@ -50,6 +65,8 @@ class ImageFolder(Dataset):
 
     def __getitem__(self, index):
         with Image.open(self.files[index]) as img:
+            if self.draft_size:
+                img.draft("RGB", (self.draft_size, self.draft_size))   # no-op for non-JPEGs
             img = img.convert("RGB")
         if self.transform is not None:
             img = self.transform(img)
@@ -82,15 +99,21 @@ class LatentShards(Dataset):
 
 
 class CaptionedLatents(LatentShards):
-    """Latent shards paired with COCO captions, for text-conditioned diffusion.
+    """Latent shards paired with captions, for text-conditioned diffusion.
 
     Shard names are the image file stems the ``encode`` task saw
-    (``000000391895``, or ``000000391895__flip`` for mirrored copies), which
-    are COCO image ids. Each id has about 5 captions in the annotation file.
+    (``000000391895``, or ``000000391895__flip`` for mirrored copies; flipped
+    copies get the original's captions).
+
+    Two caption file formats:
+    - COCO captions JSON (``captions_train2017.json``): names are COCO image
+      ids, each with about 5 captions.
+    - A plain mapping ``{"<image name>": ["caption", ...]}``, matched by name
+      as a string (e.g. written by ``scripts/prepare_faces_captions.py``).
 
     Args:
         root: folder of latent shards.
-        captions_file: COCO captions JSON (``captions_train2017.json``).
+        captions_file: caption file in one of the formats above.
         random_caption: pick a random caption per access (training);
             False always returns the first one (deterministic validation).
     """
@@ -98,15 +121,26 @@ class CaptionedLatents(LatentShards):
     def __init__(self, root: str, captions_file: str, random_caption: bool = True):
         super().__init__(root)
         with open(captions_file, encoding="utf-8") as f:
-            annotations = json.load(f)["annotations"]
-        by_id = defaultdict(list)
-        for ann in sorted(annotations, key=lambda a: a["id"]):
-            by_id[ann["image_id"]].append(ann["caption"].strip())
+            data = json.load(f)
+        if isinstance(data, dict) and "annotations" in data:      # COCO
+            by_id = defaultdict(list)
+            for ann in sorted(data["annotations"], key=lambda a: a["id"]):
+                by_id[ann["image_id"]].append(ann["caption"].strip())
+
+            def lookup(stem):
+                return by_id.get(int(stem)) if stem.isdigit() else None
+        elif isinstance(data, dict):                                # {name: [captions]}
+            by_name = {str(k): [c] if isinstance(c, str) else list(c) for k, c in data.items()}
+
+            def lookup(stem):
+                return by_name.get(stem)
+        else:
+            raise ValueError(f"{captions_file!r}: expected COCO captions JSON or a {{name: [captions]}} mapping")
 
         keep, self.captions = [], []
         for i, name in enumerate(self.names):
             stem = os.path.basename(name).removesuffix(FLIP_SUFFIX)
-            caps = by_id.get(int(stem)) if stem.isdigit() else None
+            caps = lookup(stem)
             if caps:
                 keep.append(i)
                 self.captions.append(caps)

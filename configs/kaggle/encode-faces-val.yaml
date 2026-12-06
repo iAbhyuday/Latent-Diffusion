@@ -1,0 +1,11 @@
+# Encode the 1k faces val split (no flips) for stage-2 validation.
+#   !python main.py infer -c configs/kaggle/encode-faces-val.yaml
+base: encode-faces-train.yaml
+
+inference:
+  output_dir: ${faces_latents_dir}/val
+  flip: false
+
+input:
+  params:
+    names_file: ${faces_data}/val.txt
