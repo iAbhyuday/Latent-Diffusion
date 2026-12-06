@@ -1,0 +1,15 @@
+{
+  "id": "iabhyuday/faces-data-check",
+  "title": "faces-data-check",
+  "code_file": "faces-data-check.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": ["kashyapkvh/mm-celeba-hq-dataset"],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
