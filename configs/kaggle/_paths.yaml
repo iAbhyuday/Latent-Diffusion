@@ -22,6 +22,6 @@ faces_root: ${env:FACES_ROOT,/kaggle/input/mm-celeba-hq-dataset/MM-CELEBA-HQ/ima
 # (from the dataset's MM-CELEBA-HQ/text/celeba-caption/<id>.txt files)
 faces_data: ${env:FACES_DATA,/kaggle/working/data/faces}
 faces_latents_dir: ${env:FACES_LATENTS_DIR,/kaggle/working/latents/faces-kl}
-# The faces stage 1: the fine-tuned autoencoder, or the COCO one if the
-# fine-tune is skipped. Encoding and the text LDM must use the same file.
+# The faces stage 1 (configs/kaggle/faces-kl.yaml). Encoding and the text LDM
+# must use the same file (hash-checked).
 faces_first_stage_checkpoint: ${env:FACES_FIRST_STAGE_CKPT,/kaggle/working/runs/kaggle-faces-kl/checkpoints/last.ckpt}

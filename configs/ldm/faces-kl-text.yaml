@@ -100,7 +100,7 @@ callbacks:
         - The man has blond hair and no beard. He is smiling and young.
   reconstructions: null            # autoencoder-only callback
   hub:
-    params: {repo_id: "${env:FACES_LDM_HF_REPO,null}"}   # its own repo, not the COCO run's
+    params: {repo_id: "${env:FACES_LDM_HF_REPO,null}"}   # its own repo, not HF_REPO_ID
 
 logger:
   params: {tags: [faces, ldm, text]}

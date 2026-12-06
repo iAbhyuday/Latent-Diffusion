@@ -303,6 +303,17 @@ def test_image_folder_names_file_and_draft(tmp_path):
     assert index == 0 and min(img.size) >= 16 and max(img.size) <= 64   # drafted, never below draft_size
 
 
+def test_faces_stage1_config_trains_from_scratch_on_faces():
+    cfg = load_config(os.path.join(REPO, "configs", "kaggle", "faces-kl.yaml"))
+    assert "init_from" not in cfg                                         # no COCO autoencoder
+    assert cfg["model"]["target"] == "latent_diffusion.models.VAE"
+    for split, names in (("train", "train.txt"), ("validation", "val.txt")):
+        params = cfg["data"]["params"][split]["params"]
+        assert params["root"] == cfg["faces_root"] and params["names_file"].endswith(names)
+    # lr 2.9e-4 assumes effective batch 64: 16 per GPU x 2 GPUs x 2 accumulation
+    assert cfg["data"]["params"]["batch_size"] * cfg["trainer"]["devices"] * cfg["model"]["params"]["grad_acc_steps"] == 64
+
+
 def test_faces_text_config_builds_cross_attention_unet():
     cfg = load_config(os.path.join(REPO, "configs", "ldm", "faces-kl-text.yaml"))
     params = cfg["model"]["params"]
