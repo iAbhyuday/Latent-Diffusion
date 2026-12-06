@@ -14,3 +14,14 @@ output_dir: ${env:OUTPUT_ROOT,/kaggle/working/runs}/${name}
 # Stage 2 reads latents encoded in the same session from the stage-1 run
 latents_dir: ${env:LATENTS_DIR,/kaggle/working/latents/coco17-kl}
 first_stage_checkpoint: ${env:FIRST_STAGE_CKPT,/kaggle/working/runs/kaggle-coco17-kl/checkpoints/last.ckpt}
+
+# Faces experiments (MM-CelebA-HQ, kashyapkvh/mm-celeba-hq-dataset; the
+# faces-t2i notebook finds the mount and sets FACES_ROOT)
+faces_root: ${env:FACES_ROOT,/kaggle/input/mm-celeba-hq-dataset/MM-CELEBA-HQ/images}
+# captions.json, train.txt, val.txt written by scripts/prepare_faces_captions.py
+# (from the dataset's MM-CELEBA-HQ/text/celeba-caption/<id>.txt files)
+faces_data: ${env:FACES_DATA,/kaggle/working/data/faces}
+faces_latents_dir: ${env:FACES_LATENTS_DIR,/kaggle/working/latents/faces-kl}
+# The faces stage 1 (configs/kaggle/faces-kl.yaml). Encoding and the text LDM
+# must use the same file (hash-checked).
+faces_first_stage_checkpoint: ${env:FACES_FIRST_STAGE_CKPT,/kaggle/working/runs/kaggle-faces-kl/checkpoints/last.ckpt}

@@ -1,0 +1,39 @@
+# Stage 1 on faces, from scratch: the coco17-kl KL-VAE + PatchGAN
+# (128px -> 16x16x8 latents) trained on MM-CelebA-HQ (29k train / 1k val) on
+# Kaggle T4 x2. Faces are aligned and square: Resize(128) makes the random
+# crop a no-op, flips stay on.
+#   !python main.py fit -c configs/kaggle/faces-kl.yaml
+base: [../coco17-kl.yaml, _t4x2.yaml]
+name: kaggle-faces-kl
+
+model:
+  params:
+    grad_acc_steps: 2          # 16 per GPU x 2 GPUs x 2 = effective batch 64, as lr 2.9e-4 assumes
+    disc_start: 5000           # generator steps (~11 of 30 epochs) of L1 + LPIPS before the GAN
+
+data:
+  params:
+    batch_size: 16             # per GPU
+    val_batch_size: 16
+    train:
+      params:
+        root: ${faces_root}
+        names_file: ${faces_data}/train.txt
+        draft_size: 256        # decode the 1024px JPEGs at 256px (resized to 128 anyway)
+    validation:
+      params:
+        root: ${faces_root}
+        names_file: ${faces_data}/val.txt
+        draft_size: 256
+
+trainer:
+  max_epochs: 30               # ~450 generator steps per epoch: ~13.6k steps, roughly 6-7 h on 2 T4s
+
+callbacks:
+  hub:
+    # Its own repo: the default (HF_REPO_ID) holds another run, whose
+    # README/config/checkpoints this run would overwrite
+    params: {repo_id: "${env:FACES_KL_HF_REPO,null}"}
+
+logger:
+  params: {tags: [faces, kl-vae, kaggle]}

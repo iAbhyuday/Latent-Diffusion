@@ -42,6 +42,39 @@ class FrozenCLIPTextEncoder(nn.Module):
         return self.transformer(input_ids=tokens.input_ids.to(device)).last_hidden_state
 
 
+class FrozenSiglipTextEncoder(nn.Module):
+    """SigLIP text transformer (Hugging Face ``transformers``), frozen.
+
+    Same interface as `FrozenCLIPTextEncoder`: the U-Net cross-attends to the
+    last hidden state of every token position. SigLIP is trained with every
+    prompt padded to its full 64 tokens, so prompts are always padded to
+    ``max_length`` (shorter padding gives off-distribution embeddings).
+
+    Args:
+        version: Hugging Face model id or local path; base (768-dim) by
+            default. Downloaded on first use and cached.
+        max_length: tokens per prompt; keep SigLIP's 64.
+    """
+
+    def __init__(self, version: str = "google/siglip-base-patch16-224", max_length: int = 64):
+        super().__init__()
+        from transformers import AutoTokenizer, SiglipTextModel
+
+        self.tokenizer = AutoTokenizer.from_pretrained(version)
+        self.transformer = SiglipTextModel.from_pretrained(version).eval()
+        for p in self.transformer.parameters():
+            p.requires_grad = False
+        self.max_length = max_length
+        self.embed_dim = self.transformer.config.hidden_size
+
+    @torch.no_grad()
+    def forward(self, prompts):
+        tokens = self.tokenizer(list(prompts), padding="max_length", max_length=self.max_length,
+                                truncation=True, return_tensors="pt")
+        device = next(self.transformer.parameters()).device
+        return self.transformer(input_ids=tokens.input_ids.to(device)).last_hidden_state
+
+
 class ToyTextEncoder(nn.Module):
     """Deterministic stand-in for CLIP: no download, for debug runs and tests.
 

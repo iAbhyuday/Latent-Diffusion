@@ -227,6 +227,157 @@ def test_captioned_latents_maps_names_and_flips(tmp_path):
     assert {rand[0][1] for _ in range(50)} == {"first caption of one", "second caption of one"}
 
 
+def test_captioned_latents_reads_a_plain_caption_mapping(tmp_path):
+    from latent_diffusion.data import CaptionedLatents
+
+    names = ["9", "9__flip", "29000", "5"]
+    torch.save({"latents": torch.randn(4, 4, 2, 2), "names": names}, tmp_path / "latents_00000.pt")
+    caps = tmp_path / "captions.json"
+    caps.write_text(json.dumps({"9": ["man, beard"], "29000": ["woman, smiling", "lady, grinning"]}))
+    ds = CaptionedLatents(str(tmp_path), str(caps), random_caption=False)
+    assert ds.names == ["9", "9__flip", "29000"]          # "5" has no caption
+    assert [ds[i][1] for i in range(3)] == ["man, beard", "man, beard", "woman, smiling"]
+    rand = CaptionedLatents(str(tmp_path), str(caps), random_caption=True)
+    assert {rand[2][1] for _ in range(50)} == {"woman, smiling", "lady, grinning"}
+    caps.write_text(json.dumps(["not", "a", "mapping"]))
+    with pytest.raises(ValueError, match="expected COCO captions JSON"):
+        CaptionedLatents(str(tmp_path), str(caps))
+
+
+def _load_faces_script():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "prepare_faces_captions", os.path.join(REPO, "scripts", "prepare_faces_captions.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_faces_csv(path, ids):
+    rows = ["image,caption"] + [f'{i:05d}.jpg,"{"male" if i % 2 else "female"},small Nose,Smiling."' for i in ids]
+    path.write_text("\n".join(rows) + "\n")
+
+
+def _write_faces_txt(folder, ids):
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in ids:
+        who = "man" if i % 2 else "woman"
+        (folder / f"{i}.txt").write_text(f"This {who} is smiling. \n\nThe {who}  has brown hair.\n")
+
+
+def test_prepare_faces_captions_from_txt_files(tmp_path):
+    script = _load_faces_script()
+    _write_faces_txt(tmp_path / "celeba-caption", [0, 1, 9, 10, 29000])
+    stats = script.convert(str(tmp_path / "out"), txt_dir=str(tmp_path / "celeba-caption"), val_start=29000)
+    assert stats == {"images": 5, "train": 4, "val": 1, "captions_per_image": [2, 2]}
+    captions = json.load(open(tmp_path / "out" / "captions.json"))
+    assert list(captions) == ["0", "1", "9", "10", "29000"]                 # numeric order
+    assert captions["9"] == ["This man is smiling.", "The man has brown hair."]   # blank lines dropped, spaces tidied
+    assert (tmp_path / "out" / "val.txt").read_text().split() == ["29000"]
+    with pytest.raises(ValueError, match="exactly one"):
+        script.convert(str(tmp_path / "out"))
+
+
+def test_prepare_faces_captions_from_csv(tmp_path):
+    script = _load_faces_script()
+    _write_faces_csv(tmp_path / "caps.csv", [0, 1, 9, 10, 29000, 29001])
+    stats = script.convert(str(tmp_path / "out"), csv_path=str(tmp_path / "caps.csv"), val_start=29000)
+    assert stats == {"images": 6, "train": 4, "val": 2, "captions_per_image": [1, 1]}
+    captions = json.load(open(tmp_path / "out" / "captions.json"))
+    assert list(captions) == ["0", "1", "9", "10", "29000", "29001"]       # 00009.jpg -> "9", numeric order
+    assert captions["9"] == ["male, small nose, smiling"]                   # lower case, spaced, no full stop
+    assert (tmp_path / "out" / "train.txt").read_text().split() == ["0", "1", "9", "10"]
+    assert (tmp_path / "out" / "val.txt").read_text().split() == ["29000", "29001"]
+
+
+def test_image_folder_names_file_and_draft(tmp_path):
+    from PIL import Image
+    from latent_diffusion.data import ImageFolder
+
+    for i in range(4):
+        Image.new("RGB", (64, 64), (i * 60, 0, 0)).save(tmp_path / f"{i}.jpg")
+    (tmp_path / "keep.txt").write_text("1\n3\n7\n")                     # 7 does not exist
+    ds = ImageFolder(str(tmp_path), names_file=str(tmp_path / "keep.txt"), draft_size=16)
+    assert ds.names == ["1", "3"]
+    img, index = ds[0]
+    assert index == 0 and min(img.size) >= 16 and max(img.size) <= 64   # drafted, never below draft_size
+
+
+def test_faces_stage1_config_trains_from_scratch_on_faces():
+    cfg = load_config(os.path.join(REPO, "configs", "kaggle", "faces-kl.yaml"))
+    assert "init_from" not in cfg                                         # no COCO autoencoder
+    assert cfg["model"]["target"] == "latent_diffusion.models.VAE"
+    for split, names in (("train", "train.txt"), ("validation", "val.txt")):
+        params = cfg["data"]["params"][split]["params"]
+        assert params["root"] == cfg["faces_root"] and params["names_file"].endswith(names)
+    # lr 2.9e-4 assumes effective batch 64: 16 per GPU x 2 GPUs x 2 accumulation
+    assert cfg["data"]["params"]["batch_size"] * cfg["trainer"]["devices"] * cfg["model"]["params"]["grad_acc_steps"] == 64
+
+
+def test_faces_text_config_builds_cross_attention_unet():
+    cfg = load_config(os.path.join(REPO, "configs", "ldm", "faces-kl-text.yaml"))
+    params = cfg["model"]["params"]
+    assert params["conditioning"]["target"] == "latent_diffusion.modules.FrozenSiglipTextEncoder"
+    unet = instantiate_from_config(params["unet"])
+    assert unet.config.cross_attention_dim == 768
+    assert 26e6 < sum(p.numel() for p in unet.parameters()) < 28e6
+    assert cfg["data"]["params"]["train"]["target"] == "latent_diffusion.data.CaptionedLatents"
+
+
+def test_faces_style_end_to_end(tmp_path, monkeypatch):
+    """Image folder + names_file split -> encode with flips -> text LDM on a plain
+    caption mapping -> prompted samples (tiny models, toy text encoder)."""
+    from PIL import Image
+
+    monkeypatch.setenv("OUTPUT_ROOT", str(tmp_path / "runs"))
+    faces = tmp_path / "faces"
+    faces.mkdir()
+    gen = torch.Generator().manual_seed(0)
+    for i in range(8):
+        pixels = (torch.rand(40, 40, 3, generator=gen) * 255).to(torch.uint8).numpy()
+        Image.fromarray(pixels).save(faces / f"{i}.jpg")
+    _write_faces_txt(tmp_path / "celeba-caption", range(8))
+    prep = tmp_path / "prep"
+    _load_faces_script().convert(str(prep), txt_dir=str(tmp_path / "celeba-caption"), val_start=6)
+
+    main.main(["fit", "-c", TINY_VQ])                                       # 4 x 16 x 16 latents
+    vq_ckpt = str(tmp_path / "runs" / "debug-tiny-vq" / "checkpoints" / "last.ckpt")
+    transform = [{"target": "torchvision.transforms.Resize", "params": {"size": 32}},
+                 {"target": "torchvision.transforms.CenterCrop", "params": {"size": 32}},
+                 {"target": "torchvision.transforms.ToTensor"}]
+    for split, flip in (("train", True), ("val", False)):
+        run_inference({"inference": {"task": "encode", "checkpoint": vq_ckpt, "output_dir": str(tmp_path / "lat" / split),
+                                     "device": "cpu", "batch_size": 4, "flip": flip},
+                       "input": {"target": "latent_diffusion.data.ImageFolder",
+                                 "params": {"root": str(faces), "names_file": str(prep / f"{split}.txt"),
+                                            "draft_size": 32, "transform": transform}}})
+    meta = json.load(open(tmp_path / "lat" / "train" / "meta.json"))
+    assert meta["num_latents"] == 12 and len(meta["suggested_shift_factor"]) == 4    # 6 train faces x 2
+
+    def captioned(split, random_caption):
+        return (f"{{target: latent_diffusion.data.CaptionedLatents, params: {{root: '{tmp_path / 'lat' / split}', "
+                f"captions_file: '{prep / 'captions.json'}', random_caption: {str(random_caption).lower()}}}}}")
+    main.main(["fit", "-c", TINY_LDM_TEXT, "--set",
+               "model.params.unet.params.in_channels=4", "model.params.unet.params.out_channels=4",
+               "model.params.scale_factor=null", f"model.params.latent_meta={tmp_path / 'lat' / 'train' / 'meta.json'}",
+               f"model.params.first_stage={{checkpoint: '{vq_ckpt}'}}",
+               f"data.params.train={captioned('train', True)}", f"data.params.validation={captioned('val', False)}",
+               "data.params.batch_size=4",
+               "callbacks.samples={target: latent_diffusion.callbacks.SampleImages, "
+               "params: {steps: 2, prompts: [This man is smiling., This woman is smiling.]}}"])
+    ldm_ckpt = str(tmp_path / "runs" / "debug-tiny-ldm-text" / "checkpoints" / "last.ckpt")
+    sd = torch.load(ldm_ckpt, map_location="cpu", weights_only=False)["state_dict"]
+    assert torch.allclose(sd["shift_factor"], torch.tensor(meta["suggested_shift_factor"]))
+
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("This woman is smiling, young.\nThe man has brown hair.\n")   # commas: from a file
+    out = tmp_path / "samples"
+    summary = run_inference({"inference": {"task": "sample", "checkpoint": ldm_ckpt, "output_dir": str(out),
+                                           "device": "cpu", "prompts": str(prompts), "images_per_prompt": 2,
+                                           "steps": 2, "guidance_scale": 3.0}})
+    assert summary["num_images"] == 4 and summary["num_prompts"] == 2
+
+
 def test_caption_dropout_rate():
     torch.manual_seed(0)
     model = tiny_text_ldm(cond_drop_prob=0.3)
@@ -304,6 +455,23 @@ def test_text_end_to_end_train_and_prompted_sampling(tmp_path, monkeypatch):
     assert mapping == {"sample_00000": "a red bus", "sample_00001": "a red bus",
                        "sample_00002": "a cat on a couch", "sample_00003": "a cat on a couch"}
     assert len([f for f in os.listdir(out) if f.endswith(".png")]) == 4
+
+
+def test_frozen_siglip_text_encoder_wrapper():
+    """Real transformers SigLIP path, on HF's tiny random-weight test model.
+    Skips when it cannot be downloaded (offline)."""
+    pytest.importorskip("transformers")
+    from latent_diffusion.modules import FrozenSiglipTextEncoder
+
+    try:
+        enc = FrozenSiglipTextEncoder(version="hf-internal-testing/tiny-random-SiglipModel")
+    except Exception as err:  # no network / hub unavailable
+        pytest.skip(f"tiny SigLIP test model unavailable: {err}")
+    out = enc(["woman, smiling, blonde hair", ""])
+    assert out.shape == (2, 64, enc.embed_dim)          # always padded to the full 64 tokens
+    assert not any(p.requires_grad for p in enc.parameters())
+    assert torch.equal(out, enc(["woman, smiling, blonde hair", ""]))
+    assert enc(["word " * 200]).shape == (1, 64, enc.embed_dim)         # truncated
 
 
 def test_frozen_clip_text_encoder_wrapper():

@@ -1,0 +1,13 @@
+# Text-to-face latent diffusion on Kaggle T4 x2, on the latents from
+# configs/kaggle/encode-faces-{train,val}.yaml. Downloads SigLIP base on first
+# use, so the notebook needs internet.
+#   !python main.py fit -c configs/kaggle/ldm-faces-text.yaml
+base: [../ldm/faces-kl-text.yaml, _t4x2.yaml]
+name: kaggle-ldm-faces-text
+
+data:
+  params:
+    batch_size: 64             # per GPU: effective 128, as lr 1e-4 assumes
+
+logger:
+  params: {tags: [faces, ldm, text, kaggle]}

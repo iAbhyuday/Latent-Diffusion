@@ -6,7 +6,8 @@ tensorboard
 lpips
 huggingface_hub
 diffusers            # stage 2: U-Net and noise schedulers
-transformers         # stage 2: CLIP text encoder (caption conditioning)
+transformers         # stage 2: CLIP / SigLIP text encoders (caption conditioning)
+sentencepiece        # SigLIP tokenizer
 einops
 pyyaml
 tqdm
