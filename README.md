@@ -214,6 +214,31 @@ python main.py fit -c configs/coco17-kl.yaml --resume hf://<user>/coco17-kl/chec
 python main.py infer -c configs/inference/reconstruct.yaml --set inference.checkpoint=hf://<user>/coco17-kl/checkpoints/last.ckpt
 ```
 
+### Slim checkpoints for inference
+
+A training checkpoint also stores the optimizer state and both the raw and EMA
+weights. An autoencoder's checkpoint also holds the discriminator and the LPIPS
+loss, which needs VGG weights to build. `scripts/slim_checkpoint.py` writes an
+inference-only copy:
+- it keeps the EMA weights and the config;
+- it drops everything else, so loading builds no losses and needs no `lpips`;
+- `--half` stores float16 weights.
+
+The faces models shrink from 760 MB to 167 MB (autoencoder) and from 433 MB to
+108 MB (LDM), with identical samples.
+
+```bash
+python scripts/slim_checkpoint.py hf://<user>/faces-kl@<rev>/checkpoints/last.ckpt slim/faces-kl.ckpt
+python scripts/slim_checkpoint.py hf://<user>/ldm-faces-text@<rev>/checkpoints/last.ckpt slim/ldm-faces-text.ckpt \
+    --first-stage hf://<user>/faces-kl@<rev>/slim/faces-kl.ckpt   # decode with the slim autoencoder
+```
+
+A slim checkpoint loads anywhere a full one does, but training can't resume
+from it. Its file hash differs from the full checkpoint's. A diffusion model
+*trained* on latents from the full autoencoder must therefore keep the full
+one as `first_stage`: training checks the hash against `meta.json`.
+Inference doesn't check it.
+
 ## Losses and checkpoints
 
 KL-VAE, per image:
@@ -375,6 +400,7 @@ pytest tests/
 |---|---|
 | `tests/test_config.py` | the config system and every shipped config |
 | `tests/test_models.py` | quantizers, VAE losses, gradient accumulation, EMA |
+| `tests/test_export.py` | slim checkpoints: the KL-VAE, VQ-VAE and text LDM give the same outputs as the full checkpoints, fp16 copies, no training from a slim one |
 | `tests/test_pipeline.py` | training the debug autoencoders, then reconstruct / encode / decode |
 | `tests/test_hub_logging.py` | Hub upload (with a fake Hub client), `hf://` paths, resuming the logger run |
 | `tests/test_ldm.py` | stage 2: training targets, Min-SNR, the latent hash check, sampling, caption data, caption dropout, the guidance formula, negative prompts and guidance rescale, the evaluate task (toy FID features and scorer), the CLIP wrapper (tiny test model; skipped offline), and end-to-end runs for both the unconditional and text models |
