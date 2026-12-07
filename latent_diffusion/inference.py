@@ -8,7 +8,12 @@ Tasks (``inference.task``):
 * ``decode``: latent shards -> images (PNG).
 * ``sample``: a diffusion checkpoint (``LatentDiffusion``) -> generated
   images (PNG), optionally also their latents as shards. Text-conditioned
-  models take ``prompts`` (list or text file) and ``guidance_scale``.
+  models take ``prompts`` (list or text file), ``guidance_scale``,
+  ``negative_prompt`` and ``guidance_rescale``.
+* ``evaluate``: a diffusion checkpoint + real images (``input``) ->
+  ``metrics.json`` with FID and, for text-conditioned models, a prompt-match
+  score (SigLIP / CLIP cosine similarity; prompts are the real images'
+  captions from ``captions_file``). See ``configs/inference/evaluate.yaml``.
 
 The model is rebuilt from the run config that ``main.py fit`` stores in every
 checkpoint, so a checkpoint path is all inference needs. For checkpoints
@@ -29,10 +34,11 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
 from latent_diffusion.config import get_obj_from_str, instantiate_from_config, load_config
-from latent_diffusion.data import FLIP_SUFFIX, build_dataset
+from latent_diffusion.data import FLIP_SUFFIX, build_dataset, caption_lookup
+from latent_diffusion import metrics as metrics_lib
 from latent_diffusion.hub import resolve_checkpoint
 
-TASKS = ("reconstruct", "encode", "decode", "sample")
+TASKS = ("reconstruct", "encode", "decode", "sample", "evaluate")
 
 
 def resolve_device(name: str = "auto") -> torch.device:
@@ -142,10 +148,14 @@ def run_inference(cfg: dict) -> dict:
         with torch.no_grad(), _autocast(device, icfg.get("precision")):
             summary = _sample(model, out_dir, icfg, device)
     else:
-        value_range = icfg.get("value_range") or run_cfg.get("value_range") or [-1.0, 1.0]
+        if task == "evaluate":   # real images: no stage-1 transform to follow, ToTensor gives [0, 1]
+            value_range = icfg.get("value_range") or [0.0, 1.0]
+        else:
+            value_range = icfg.get("value_range") or run_cfg.get("value_range") or [-1.0, 1.0]
         input_cfg = cfg["input"]
         params = dict(input_cfg.get("params") or {})
-        if task != "decode" and "transform" not in params and _accepts(input_cfg["target"], "transform"):
+        if task not in ("decode", "evaluate") and "transform" not in params \
+                and _accepts(input_cfg["target"], "transform"):
             default = _default_transform(run_cfg)
             if default is not None:
                 params["transform"] = default
@@ -158,7 +168,8 @@ def run_inference(cfg: dict) -> dict:
             pin_memory=device.type == "cuda",
         )
         names = getattr(dataset, "names", None)
-        runner = {"reconstruct": _reconstruct, "encode": _encode, "decode": _decode}[task]
+        runner = {"reconstruct": _reconstruct, "encode": _encode, "decode": _decode,
+                  "evaluate": _evaluate}[task]
         with torch.no_grad(), _autocast(device, icfg.get("precision")):
             summary = runner(model, loader, names, out_dir, icfg, value_range, device,
                              model_target=run_cfg["model"]["target"])
@@ -314,7 +325,7 @@ def _sample(model, out_dir, icfg, device):
     gen = torch.Generator().manual_seed(int(icfg.get("seed", 0)))
     extra = {}
     if prompts:
-        extra["guidance_scale"] = icfg.get("guidance_scale")
+        extra.update(_guidance_kwargs(icfg))
     writer = None
     if icfg.get("save_latents", False):
         writer = _ShardWriter(out_dir, icfg.get("shard_size", 4096),
@@ -343,6 +354,119 @@ def _sample(model, out_dir, icfg, device):
     summary = {"num_images": len(jobs), "seed": int(icfg.get("seed", 0)),
                "steps": icfg.get("steps") or getattr(model, "num_inference_steps", None)}
     if prompts:
-        summary.update({"num_prompts": len(prompts),
-                        "guidance_scale": icfg.get("guidance_scale") or getattr(model, "guidance_scale", None)})
+        summary.update({"num_prompts": len(prompts), **_guidance_summary(model, icfg)})
     return summary
+
+
+def _guidance_kwargs(icfg):
+    """Classifier-free guidance options of the sample / evaluate tasks."""
+    return {"guidance_scale": icfg.get("guidance_scale"), "negative_prompt": icfg.get("negative_prompt"),
+            "guidance_rescale": float(icfg.get("guidance_rescale") or 0.0)}
+
+
+def _guidance_summary(model, icfg):
+    scale = icfg.get("guidance_scale")
+    return {"guidance_scale": getattr(model, "guidance_scale", None) if scale is None else float(scale),
+            "negative_prompt": icfg.get("negative_prompt"),
+            "guidance_rescale": float(icfg.get("guidance_rescale") or 0.0)}
+
+
+def _no_autocast(device):
+    """Metrics run in full precision even when sampling uses autocast."""
+    return torch.autocast(device_type=device.type, enabled=False)
+
+
+def _evaluate(model, loader, names, out_dir, icfg, value_range, device, **_):
+    """FID and prompt-match score of generated images against real ones.
+
+    The real images (``input``, e.g. the validation faces, transformed to the
+    model's resolution) are the FID reference. For a text-conditioned model
+    with ``captions_file``, the prompts are their captions: sample ``i`` uses
+    caption ``i // R`` of real image ``i % R`` (R = real images with
+    captions), so 5000 samples from 1000 faces use 5 captions of each. The
+    real images scored against their first caption give the reference
+    prompt-match score. Writes ``metrics.json``, and the first
+    ``save_images`` samples as PNG (with ``prompts.json``).
+    """
+    if not hasattr(model, "sample"):
+        raise TypeError(f"task 'evaluate' needs a diffusion model, got {type(model).__name__}")
+    if names is None:
+        raise ValueError("task 'evaluate' needs an input dataset with names (e.g. latent_diffusion.data.ImageFolder)")
+    conditional = getattr(model, "conditional", False)
+    captions = [None] * len(names)
+    if conditional and icfg.get("captions_file"):
+        lookup = caption_lookup(icfg["captions_file"])
+        captions = [lookup(os.path.basename(n).removesuffix(FLIP_SUFFIX)) for n in names]
+    captioned = [i for i, c in enumerate(captions) if c]
+    if conditional and not captioned:
+        print("evaluate: no captions for the real images; sampling with the empty prompt")
+
+    fid_feature = icfg.get("fid_feature", 2048)
+    fid = metrics_lib.build_fid(fid_feature, device) if fid_feature else None
+    scorer = None
+    if captioned and icfg.get("text_score"):
+        scorer = instantiate_from_config(icfg["text_score"]).eval().to(device)
+
+    num_real, real_scores = 0, []
+    for images, indices in loader:
+        unit = _to_unit(images, value_range)
+        with _no_autocast(device):
+            if fid is not None:
+                fid.update(unit.to(fid.device), real=True)
+            if scorer is not None:
+                keep = [k for k, i in enumerate(indices.tolist()) if captions[i]]
+                if keep:
+                    texts = [captions[indices[k].item()][0] for k in keep]
+                    real_scores.append(scorer(unit[keep].to(device), texts).float().cpu())
+        num_real += len(images)
+
+    num_images = int(icfg.get("num_images", 1000))
+    if captioned:
+        prompts = []
+        for i in range(num_images):
+            caps = captions[captioned[i % len(captioned)]]
+            prompts.append(caps[(i // len(captioned)) % len(caps)])
+    else:
+        prompts = None
+    batch_size = int(icfg.get("batch_size", 16))
+    save_images = int(icfg.get("save_images", 0))
+    gen = torch.Generator().manual_seed(int(icfg.get("seed", 0)))
+    extra = _guidance_kwargs(icfg) if conditional else {}
+    scores, prompt_of = [], {}
+    for start in range(0, num_images, batch_size):
+        n = min(batch_size, num_images - start)
+        batch_prompts = prompts[start:start + n] if prompts else None
+        latents = model.sample(n, generator=gen, steps=icfg.get("steps"), eta=float(icfg.get("eta", 0.0)),
+                               prompts=batch_prompts, **extra)
+        images = model.to_unit(model.decode(latents))
+        with _no_autocast(device):
+            if fid is not None:
+                fid.update(images.float().to(fid.device), real=False)
+            if scorer is not None:
+                scores.append(scorer(images, batch_prompts).float().cpu())
+        for i in range(max(0, min(n, save_images - start))):
+            name = f"sample_{start + i:05d}"
+            save_image(images[i].float().cpu(), _out_path(out_dir, name, ".png"))
+            if batch_prompts:
+                prompt_of[name] = batch_prompts[i]
+
+    metrics = {"num_images": num_images, "num_real": num_real, "seed": int(icfg.get("seed", 0)),
+               "steps": icfg.get("steps") or getattr(model, "num_inference_steps", None),
+               "eta": float(icfg.get("eta", 0.0))}
+    if conditional:
+        metrics.update(_guidance_summary(model, icfg))
+    if fid is not None:
+        with _no_autocast(device):
+            metrics["fid"] = float(fid.compute())
+        metrics["fid_feature"] = int(fid_feature)
+    if scores:
+        scores = torch.cat(scores)
+        metrics.update({"text_score": float(scores.mean()), "text_score_std": float(scores.std()),
+                        "text_score_real": float(torch.cat(real_scores).mean()) if real_scores else None,
+                        "text_score_model": (icfg["text_score"].get("params") or {}).get("version")})
+    with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
+    if prompt_of:
+        with open(os.path.join(out_dir, "prompts.json"), "w", encoding="utf-8") as f:
+            json.dump(prompt_of, f, indent=2)
+    return dict(metrics)

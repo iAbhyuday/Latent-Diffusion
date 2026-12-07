@@ -73,6 +73,32 @@ class ImageFolder(Dataset):
         return img, index
 
 
+def caption_lookup(captions_file: str):
+    """Read a caption file; returns ``lookup(image_stem) -> [captions] or None``.
+
+    Formats: COCO captions JSON (``captions_train2017.json``, stems are image
+    ids) or a plain mapping ``{"<image name>": ["caption", ...]}`` (e.g.
+    written by ``scripts/prepare_faces_captions.py``), matched as a string.
+    """
+    with open(captions_file, encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and "annotations" in data:      # COCO
+        by_id = defaultdict(list)
+        for ann in sorted(data["annotations"], key=lambda a: a["id"]):
+            by_id[ann["image_id"]].append(ann["caption"].strip())
+
+        def lookup(stem):
+            return by_id.get(int(stem)) if stem.isdigit() else None
+    elif isinstance(data, dict):                                # {name: [captions]}
+        by_name = {str(k): [c] if isinstance(c, str) else list(c) for k, c in data.items()}
+
+        def lookup(stem):
+            return by_name.get(stem)
+    else:
+        raise ValueError(f"{captions_file!r}: expected COCO captions JSON or a {{name: [captions]}} mapping")
+    return lookup
+
+
 class LatentShards(Dataset):
     """Latents written by the ``encode`` inference task.
 
@@ -120,23 +146,7 @@ class CaptionedLatents(LatentShards):
 
     def __init__(self, root: str, captions_file: str, random_caption: bool = True):
         super().__init__(root)
-        with open(captions_file, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and "annotations" in data:      # COCO
-            by_id = defaultdict(list)
-            for ann in sorted(data["annotations"], key=lambda a: a["id"]):
-                by_id[ann["image_id"]].append(ann["caption"].strip())
-
-            def lookup(stem):
-                return by_id.get(int(stem)) if stem.isdigit() else None
-        elif isinstance(data, dict):                                # {name: [captions]}
-            by_name = {str(k): [c] if isinstance(c, str) else list(c) for k, c in data.items()}
-
-            def lookup(stem):
-                return by_name.get(stem)
-        else:
-            raise ValueError(f"{captions_file!r}: expected COCO captions JSON or a {{name: [captions]}} mapping")
-
+        lookup = caption_lookup(captions_file)
         keep, self.captions = [], []
         for i, name in enumerate(self.names):
             stem = os.path.basename(name).removesuffix(FLIP_SUFFIX)

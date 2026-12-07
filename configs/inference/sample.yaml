@@ -21,3 +21,5 @@ inference:
   # prompts: [a cat sleeping on a couch, a red bus on a city street]   # or a .txt file, one per line
   # images_per_prompt: 4
   # guidance_scale: 7.5        # null: the model's default; 1 = no guidance
+  # negative_prompt: blurry, distorted face   # replaces the empty prompt in guidance
+  # guidance_rescale: 0.7    # 0 = off; less over-saturation at high guidance

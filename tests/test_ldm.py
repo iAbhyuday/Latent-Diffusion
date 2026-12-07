@@ -508,3 +508,119 @@ def test_frozen_clip_text_encoder_wrapper():
     assert not any(p.requires_grad for p in enc.parameters())
     assert torch.equal(out, enc(["a cat sleeping on a couch", ""]))
     assert enc(["word " * 100]).shape == (1, 16, enc.embed_dim)          # truncated to max_length
+
+
+def test_negative_prompt_replaces_the_empty_prompt_in_guidance():
+    model = tiny_text_ldm().eval()
+    prompts, negative, scale = ["a red bus", "a cat on a couch"], "a plate of food", 3.0
+    got = model.sample(2, generator=torch.Generator().manual_seed(0), steps=1,
+                       prompts=prompts, guidance_scale=scale, negative_prompt=negative)
+
+    sampler = model.make_sampler()
+    sampler.set_timesteps(1)
+    x = torch.randn((2, *model.latent_shape), generator=torch.Generator().manual_seed(0))
+    t = sampler.timesteps[0]
+    tb = torch.full((2,), int(t), dtype=torch.long)
+    out_c = model.denoise(x, tb, model.encode_text(prompts))
+    out_n = model.denoise(x, tb, model.encode_text([negative] * 2))
+    expected = sampler.step(out_n + scale * (out_c - out_n), t, x).prev_sample / model.scale_factor
+    assert torch.allclose(got, expected, atol=1e-5)
+
+    plain = model.sample(2, generator=torch.Generator().manual_seed(0), steps=1, prompts=prompts,
+                         guidance_scale=scale)
+    assert not torch.allclose(got, plain)
+    with pytest.raises(ValueError, match="negative prompts for"):
+        model.sample(2, steps=1, prompts=prompts, negative_prompt=["a", "b", "c"])
+    with pytest.raises(ValueError, match="unconditional"):
+        tiny_ldm().sample(1, steps=1, negative_prompt="blurry")
+
+
+def test_guidance_rescale():
+    from latent_diffusion.models import LatentDiffusion
+
+    gen = torch.Generator().manual_seed(0)
+    cond = torch.randn(3, 4, 8, 8, generator=gen)
+    guided = 4 * torch.randn(3, 4, 8, 8, generator=gen) + 1
+    full = LatentDiffusion._rescale_guidance(guided, cond, 1.0)
+    assert torch.allclose(full.std(dim=(1, 2, 3)), cond.std(dim=(1, 2, 3)), atol=1e-5)   # per-sample std matched
+    assert torch.allclose(full / guided, (full / guided)[:, :1, :1, :1].expand_as(full), atol=1e-5)   # only scaled
+    half = LatentDiffusion._rescale_guidance(guided, cond, 0.5)
+    assert torch.allclose(half, 0.5 * full + 0.5 * guided, atol=1e-5)
+
+    model = tiny_text_ldm().eval()
+    kw = dict(steps=2, prompts=["a red bus", "a cat"], guidance_scale=5.0)
+    base = model.sample(2, generator=torch.Generator().manual_seed(0), **kw)
+    off = model.sample(2, generator=torch.Generator().manual_seed(0), guidance_rescale=0.0, **kw)
+    on = model.sample(2, generator=torch.Generator().manual_seed(0), guidance_rescale=0.7, **kw)
+    assert torch.equal(base, off) and not torch.allclose(base, on)
+
+
+class _ToyFeatures(torch.nn.Module):
+    """Stand-in for Inception in FID: 2x2 average colours (12 features), no download."""
+
+    def forward(self, images):
+        return torch.nn.functional.adaptive_avg_pool2d(images.float(), 2).flatten(1)
+
+
+class _ToyTextScore(torch.nn.Module):
+    """Stand-in for SigLIP: mean brightness, plus 1 for prompts about a man."""
+
+    def forward(self, images, texts):
+        return images.float().mean(dim=(1, 2, 3)) + torch.tensor([float("man" in t.split()) for t in texts])
+
+
+def test_evaluate_task_fid_and_text_score(tmp_path, monkeypatch):
+    """Fit a tiny VQ + text LDM, then score samples against an image folder
+    with a captions mapping (toy FID features and text scorer, no downloads)."""
+    from PIL import Image
+    from torchmetrics.image.fid import FrechetInceptionDistance
+
+    import latent_diffusion.metrics as metrics
+
+    monkeypatch.setenv("OUTPUT_ROOT", str(tmp_path / "runs"))
+    monkeypatch.setattr(metrics, "build_fid",
+                        lambda feature, device: FrechetInceptionDistance(feature=_ToyFeatures(), normalize=True))
+    monkeypatch.setattr(metrics, "ToyTextScore", _ToyTextScore, raising=False)
+
+    main.main(["fit", "-c", TINY_VQ])
+    vq_ckpt = str(tmp_path / "runs" / "debug-tiny-vq" / "checkpoints" / "last.ckpt")
+    main.main(["fit", "-c", TINY_LDM_TEXT, "--set",
+               "model.params.unet.params.in_channels=4", "model.params.unet.params.out_channels=4",
+               "data.params.train.params.channels=4", "data.params.validation.params.channels=4",
+               f"model.params.first_stage={{checkpoint: '{vq_ckpt}'}}", "callbacks.samples=null"])
+    ldm_ckpt = str(tmp_path / "runs" / "debug-tiny-ldm-text" / "checkpoints" / "last.ckpt")
+
+    real = tmp_path / "real"
+    real.mkdir()
+    gen = torch.Generator().manual_seed(0)
+    for i in range(5):
+        pixels = (torch.rand(40, 40, 3, generator=gen) * 255).to(torch.uint8).numpy()
+        Image.fromarray(pixels).save(real / f"{i}.png")
+    captions = {str(i): [f"This {'man' if i % 2 else 'woman'} is smiling.", f"Face {i}, second caption."]
+                for i in range(4)}                                    # image 4 has no caption
+    (tmp_path / "captions.json").write_text(json.dumps(captions))
+    transform = [{"target": "torchvision.transforms.Resize", "params": {"size": 32}},
+                 {"target": "torchvision.transforms.ToTensor"}]
+    out = tmp_path / "eval"
+    summary = run_inference({
+        "inference": {"task": "evaluate", "checkpoint": ldm_ckpt, "output_dir": str(out), "device": "cpu",
+                      "num_images": 6, "batch_size": 4, "steps": 2, "guidance_scale": 2.0,
+                      "negative_prompt": "blurry", "guidance_rescale": 0.5,
+                      "captions_file": str(tmp_path / "captions.json"), "save_images": 5,
+                      "text_score": {"target": "latent_diffusion.metrics.ToyTextScore"}},
+        "input": {"target": "latent_diffusion.data.ImageFolder",
+                  "params": {"root": str(real), "transform": transform}}})
+
+    metrics_file = json.load(open(out / "metrics.json"))
+    assert summary["task"] == "evaluate" and metrics_file["fid"] == summary["fid"]
+    assert metrics_file["num_images"] == 6 and metrics_file["num_real"] == 5
+    assert metrics_file["fid"] >= 0 and metrics_file["guidance_rescale"] == 0.5
+    assert metrics_file["negative_prompt"] == "blurry" and metrics_file["guidance_scale"] == 2.0
+    # sample i uses caption i // 4 of captioned real image i % 4
+    prompts = json.load(open(out / "prompts.json"))
+    assert prompts == {"sample_00000": "This woman is smiling.", "sample_00001": "This man is smiling.",
+                       "sample_00002": "This woman is smiling.", "sample_00003": "This man is smiling.",
+                       "sample_00004": "Face 0, second caption."}
+    assert len(glob.glob(str(out / "*.png"))) == 5
+    # real images vs their first caption: brightness + 1 for the 2 "man" captions out of 4
+    assert 0.5 < metrics_file["text_score_real"] < 1.5 and "text_score" in metrics_file

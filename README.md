@@ -68,7 +68,7 @@ On a Mac, add `--set trainer.accelerator=mps` to train on the Apple GPU
 | `configs/ldm/coco17-kl-uncond.yaml` | stage 2: unconditional latent diffusion (64M U-Net) | COCO-17 latents of `coco17-kl` |
 | `configs/ldm/coco17-kl-text.yaml` | stage 2: caption-conditioned (101M U-Net + frozen CLIP ViT-L/14) | COCO-17 latents + captions |
 | `configs/debug/*.yaml` | tiny versions for smoke tests | random images / latents |
-| `configs/inference/*.yaml` | reconstruct / encode / decode / sample | image folder, latent shards or noise |
+| `configs/inference/*.yaml` | reconstruct / encode / decode / sample / evaluate | image folder, latent shards or noise |
 
 ### Anatomy of a training config
 
@@ -308,6 +308,32 @@ python main.py infer -c configs/inference/sample.yaml --set inference.checkpoint
 `prompts.json` in the output folder maps each image to its prompt. The W&B
 sample grid (`val/samples`) uses fixed prompts, captioned under each image.
 
+Two more sampling options (in `sample` and `evaluate`):
+- `negative_prompt` (e.g. `blurry, distorted face`) replaces the empty prompt
+  as `uncond`, so guidance also steers away from it.
+- `guidance_rescale` (0 = off, about 0.7 is typical) scales the guided
+  prediction back towards the conditional prediction's standard deviation.
+  This reduces the over-saturated colours of high guidance scales.
+
+### Scoring samples
+
+The `evaluate` task gives two numbers per checkpoint, written to
+`metrics.json`:
+- **FID** (realism; lower is better): generated images vs the real images in
+  `input`.
+- **`text_score`** (prompt match; higher is better): SigLIP image–text cosine
+  similarity. The prompts are the real images' captions. `text_score_real`,
+  the real images scored against their own captions, is the reference.
+
+```bash
+python main.py infer -c configs/inference/evaluate.yaml --set inference.checkpoint=runs/ldm-faces-kl-text/checkpoints/last.ckpt
+```
+
+FID depends on the number of samples and on the reference images, so only
+compare runs evaluated with the same settings. The faces LDM is conditioned
+on the same SigLIP that scores it, which can flatter `text_score`. For a
+stricter check, set `text_score.params.version` to a CLIP model.
+
 ## Inference
 
 `main.py fit` stores the resolved config inside every checkpoint, so a
@@ -320,6 +346,7 @@ and the value range all come from it.
 | `encode` | image folder | `latents_00000.pt` shards (`{"latents", "names"}`) + `meta.json` (shape, mean/std, suggested scale factor, checkpoint sha256) |
 | `decode` | latent shards | PNGs named after the source images |
 | `sample` | a diffusion checkpoint (+ prompts for text models) | generated PNGs (+ `prompts.json`; latent shards with `save_latents: true`) |
+| `evaluate` | a diffusion checkpoint + real images (+ their captions) | `metrics.json` (FID, SigLIP / CLIP prompt-match score) + the first few samples |
 
 For the KL-VAE, `encode_kwargs: {sample: true}` uses posterior samples
 instead of means.
@@ -350,6 +377,6 @@ pytest tests/
 | `tests/test_models.py` | quantizers, VAE losses, gradient accumulation, EMA |
 | `tests/test_pipeline.py` | training the debug autoencoders, then reconstruct / encode / decode |
 | `tests/test_hub_logging.py` | Hub upload (with a fake Hub client), `hf://` paths, resuming the logger run |
-| `tests/test_ldm.py` | stage 2: training targets, Min-SNR, the latent hash check, sampling, caption data, caption dropout, the guidance formula, the CLIP wrapper (tiny test model; skipped offline), and end-to-end runs for both the unconditional and text models |
+| `tests/test_ldm.py` | stage 2: training targets, Min-SNR, the latent hash check, sampling, caption data, caption dropout, the guidance formula, negative prompts and guidance rescale, the evaluate task (toy FID features and scorer), the CLIP wrapper (tiny test model; skipped offline), and end-to-end runs for both the unconditional and text models |
 
 All tests run on CPU with tiny models.

@@ -1,0 +1,13 @@
+# FID + SigLIP prompt-match score of the faces text LDM on one T4, against the
+# 1k validation faces (configs/inference/evaluate.yaml). Needs internet for
+# the Inception and SigLIP weights on first use.
+#   !python main.py infer -c configs/kaggle/eval-faces.yaml
+#   !python main.py infer -c configs/kaggle/eval-faces.yaml --set inference.guidance_scale=3 inference.output_dir=/kaggle/working/outputs/eval-faces-g3
+base: [../inference/evaluate.yaml, _paths.yaml]
+name: kaggle-eval-faces          # only used by the shared paths file
+
+inference:
+  checkpoint: /kaggle/working/runs/kaggle-ldm-faces-text/checkpoints/last.ckpt
+  output_dir: /kaggle/working/outputs/eval-faces
+  device: cuda
+  precision: 16

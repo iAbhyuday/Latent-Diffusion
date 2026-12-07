@@ -1,0 +1,51 @@
+# Score a latent diffusion checkpoint: FID (realism, vs the real images in
+# `input`) and, for text-conditioned models, a prompt-match score (SigLIP /
+# CLIP image-text cosine similarity; prompts are the real images' captions).
+# Writes metrics.json (and the first `save_images` samples). Defaults: the
+# faces text LDM against the 1k validation faces.
+#   python main.py infer -c configs/inference/evaluate.yaml \
+#       --set inference.checkpoint=runs/ldm-faces-kl-text/checkpoints/last.ckpt
+#
+# FID depends on num_images and the reference images: only compare runs with
+# the same settings. Sampling options are the sample task's (sample.yaml).
+data_root: ${env:DATA_ROOT,./data}
+faces_root: ${env:FACES_ROOT,${data_root}/mm-celeba-hq/images}
+faces_data: ${data_root}/faces             # captions.json, val.txt (scripts/prepare_faces_captions.py)
+resolution: 128                            # the model's image size
+
+inference:
+  task: evaluate
+  checkpoint: ./runs/ldm-faces-kl-text/checkpoints/last.ckpt
+  output_dir: ./outputs/evaluate
+  device: auto
+  precision: 32              # sampling only; the metrics always run in float32
+  use_ema: true
+  num_images: 5000           # generated images (5 captions of each of the 1k val faces)
+  batch_size: 64
+  num_workers: 4             # for reading the real images
+  seed: 0
+  steps: 50
+  eta: 0.0
+  guidance_scale: null       # null: the model's default
+  negative_prompt: null      # e.g. "blurry, distorted face" (replaces the empty prompt in guidance)
+  guidance_rescale: 0.0      # e.g. 0.7: less over-saturation at high guidance
+  captions_file: ${faces_data}/captions.json   # prompts; null: unconditional samples, FID only
+  fid_feature: 2048          # Inception pool features (standard FID); null: skip FID
+  text_score:                # null: skip the prompt-match score
+    target: latent_diffusion.metrics.TextImageScore
+    params: {version: google/siglip-base-patch16-224}
+  save_images: 64            # also save the first N samples as PNG (+ prompts.json)
+  # value_range: [0, 1]      # range of the transformed real images (ToTensor: [0, 1])
+
+input:                       # real images: the FID reference and the captions' keys
+  target: latent_diffusion.data.ImageFolder
+  params:
+    root: ${faces_root}
+    names_file: ${faces_data}/val.txt
+    draft_size: 256          # decode large JPEGs at reduced size (resized to 128 anyway)
+    transform:               # to the model's resolution, in [0, 1]
+      - target: torchvision.transforms.Resize
+        params: {size: "${resolution}"}
+      - target: torchvision.transforms.CenterCrop
+        params: {size: "${resolution}"}
+      - target: torchvision.transforms.ToTensor
