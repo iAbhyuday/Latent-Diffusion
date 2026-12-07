@@ -16,7 +16,7 @@ with functions that return PIL images:
   (SDEdit): low strength keeps the face, high strength follows the prompt.
 
 `build_app(playground)` puts them in a Gradio UI (needs ``pip install
-gradio``); ``kaggle/faces-playground`` is the notebook that runs it.
+gradio``); ``notebooks/faces-playground.ipynb`` is the notebook that runs it.
 """
 import os
 import random

@@ -374,6 +374,8 @@ pg = Playground("hf://<owner>/<ldm-repo>@<revision>/checkpoints/last.ckpt")
 build_app(pg).launch()
 ```
 
+`notebooks/faces-playground.ipynb` runs the inline experiments and the app.
+
 ## Extending
 
 To add a new component, write the class and reference it from a config:
