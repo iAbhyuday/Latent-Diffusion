@@ -351,6 +351,29 @@ and the value range all come from it.
 For the KL-VAE, `encode_kwargs: {sample: true}` uses posterior samples
 instead of means.
 
+## Playground
+
+`latent_diffusion/playground.py` loads a text-to-image checkpoint (local or
+`hf://`) for interactive experiments. It runs on CUDA, Apple MPS or the CPU.
+Each function returns PIL images:
+
+| Function | What it shows |
+|---|---|
+| `generate`, `guidance_sweep` | text to image; one seed across guidance scales |
+| `trajectory` | the latents and the predicted final image at steps of a sampling run |
+| `interpolate` | a walk between two prompts and/or two seeds (`save_gif` animates it) |
+| `reconstruct`, `latent_maps`, `edit_latents` | a face through the autoencoder; its latent channels as heatmaps; decoding after scaling or shifting channels |
+| `img2img` | SDEdit: noise a face's latents part-way and denoise towards a new prompt |
+
+`build_caption` writes captions in the style of the faces training captions.
+`build_app` wraps everything in a Gradio UI (`pip install gradio`):
+
+```python
+from latent_diffusion.playground import Playground, build_app
+pg = Playground("hf://<owner>/<ldm-repo>@<revision>/checkpoints/last.ckpt")
+build_app(pg).launch()
+```
+
 ## Extending
 
 To add a new component, write the class and reference it from a config:
@@ -378,5 +401,6 @@ pytest tests/
 | `tests/test_pipeline.py` | training the debug autoencoders, then reconstruct / encode / decode |
 | `tests/test_hub_logging.py` | Hub upload (with a fake Hub client), `hf://` paths, resuming the logger run |
 | `tests/test_ldm.py` | stage 2: training targets, Min-SNR, the latent hash check, sampling, caption data, caption dropout, the guidance formula, negative prompts and guidance rescale, the evaluate task (toy FID features and scorer), the CLIP wrapper (tiny test model; skipped offline), and end-to-end runs for both the unconditional and text models |
+| `tests/test_playground.py` | the playground functions on tiny models: seeds, trajectories, interpolation, latent edits, img2img, caption building |
 
 All tests run on CPU with tiny models.
