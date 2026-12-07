@@ -5,6 +5,51 @@ what to do about it. Newest first.
 
 ---
 
+## 2026-12-07 · Faces: stage 1 (50 epochs) and the text LDM on Kaggle 2× T4
+
+Run: `configs/kaggle/faces-kl.yaml` from scratch on MM-CelebA-HQ (29k train
+faces), 30 epochs, resumed to 50; then encode (58k latents with flips) and
+`configs/kaggle/ldm-faces-text.yaml`.
+
+### 1. Text LDM hangs in the sanity check: forked DataLoader worker  ✅ fixed
+
+**Symptom:** after the SigLIP load report and Lightning's `batch_size`
+warning, no progress. GPU 0 at **0%**, GPU 1 at **100%**, ~1 GiB on each,
+one CPU core busy, for minutes. Not the #13 pattern (both GPUs at 100%).
+
+**Cause (most likely; not confirmed with a stack dump):** rank 0 starts
+threads that rank 1 does not (W&B, and the Hub callback committing the model
+card in a background thread at `on_fit_start`). DataLoader workers are made
+with `fork`, which copies the process, including any lock another thread
+holds at that instant, but not the thread that would release it. A worker
+forked mid-upload inherits a held lock and freezes the first time it needs
+it. With 2 workers taking turns, rank 0 got sanity batch 0 and then waited
+forever for batch 1 (no GPU, no CPU), while rank 1 finished both batches and
+spun in the end-of-validation `sync_dist` all-reduce. A race: stage 1 ran the
+same callbacks without hanging, but its workers happened to start at a
+different moment.
+
+**Fix:** `num_workers: 0` in the latent-based LDM configs (`configs/ldm/*`
+and the Kaggle overlays, which otherwise inherit `_t4x2.yaml`'s 2). Latents
+are held in memory, so loading in the main process costs nothing: 3.96 it/s
+on 2× T4 with it. Image datasets (stage 1, encode) still need workers to
+decode JPEGs; if this ever hits them, use a `spawn`/`forkserver` worker
+context instead.
+
+**How to tell next time:** one GPU at 0% and the other at 100% means one rank
+is blocked outside NCCL. `pip install py-spy` in the Kaggle console, then
+`py-spy dump --pid <pid>` for each `main.py fit` process shows where.
+
+### 2. Stage 1 on faces tops out around 23 dB PSNR at f8
+
+`val_psnr` 18.7 → 22.8 dB over 30 epochs, then only +0.3 dB for 20 more
+(23.1 dB; 23.0 on 64 val faces with the EMA weights). With 16×16×8 latents for
+128px faces, each latent position covers an 8×8 patch (about an eye), so fine
+detail is lost and rare objects are dropped (headphones redrawn as hair).
+Training longer barely helps; an f4 autoencoder (32×32×4) is the lever.
+
+---
+
 ## 2026-12-06 · Stage 1 (KL-VAE) 30-epoch run on Kaggle 2× T4
 
 Run: `configs/kaggle/coco17-kl.yaml` on both T4s (DDP, fp16), 20k COCO
