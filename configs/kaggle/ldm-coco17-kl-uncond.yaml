@@ -7,6 +7,7 @@ name: kaggle-ldm-coco17-kl-uncond
 data:
   params:
     batch_size: 64             # per GPU: effective 128, as lr 1e-4 assumes
+    num_workers: 0             # not _t4x2.yaml's 2: forked workers can hang DDP here (see ../ldm)
 
 trainer:
   max_epochs: 20               # 40k latents / 128 = ~310 steps per epoch

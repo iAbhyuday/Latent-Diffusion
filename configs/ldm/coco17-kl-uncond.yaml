@@ -52,8 +52,11 @@ data:
   target: latent_diffusion.data.DataModule
   params:
     batch_size: 128
-    num_workers: 2                 # latents are held in memory; little loading work
-    persistent_workers: true
+    # Latents are held in memory, so the main process loads batches itself.
+    # Worker processes are forked after rank 0 has started its W&B and Hub
+    # upload threads; a fork that copies a held lock froze a worker and hung
+    # 2-GPU DDP (docs/learnings.md).
+    num_workers: 0
     train:
       target: latent_diffusion.data.LatentShards
       params: {root: "${latents_dir}/train"}
