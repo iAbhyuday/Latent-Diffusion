@@ -117,11 +117,11 @@ class VAE(pl.LightningModule):
         self,
         encoder: dict,
         decoder: dict,
-        discriminator: dict,
-        perceptual_loss: dict,
         embed_dim: int,
-        optimizer: dict,
-        disc_optimizer: dict,
+        discriminator: dict = None,
+        perceptual_loss: dict = None,
+        optimizer: dict = None,
+        disc_optimizer: dict = None,
         scheduler: dict = None,
         disc_scheduler: dict = None,
         kl_weight: float = 1e-6,
@@ -169,7 +169,9 @@ class VAE(pl.LightningModule):
         self.decoder = instantiate_from_config(decoder)
         self.post_quant = nn.Conv2d(embed_dim, self.decoder.in_channels, kernel_size=1)
 
-        self.discriminator = instantiate_from_config(discriminator)
+        # Training-only parts: a slim checkpoint (scripts/slim_checkpoint.py)
+        # leaves them out, giving an inference-only model (no LPIPS / VGG).
+        self.discriminator = instantiate_from_config(discriminator) if discriminator else None
         # Multi-GPU (DDP): keep the discriminator out of DDP's gradient
         # bookkeeping. DDP then only manages the autoencoder, whose parameters
         # are all used every step, so plain `ddp` works (no
@@ -177,16 +179,17 @@ class VAE(pl.LightningModule):
         # and the discriminator's own backward pass does not re-enter DDP.
         # Its weights and gradients are synced by hand instead (see
         # on_fit_start and _sync_discriminator_grads).
-        self._ddp_params_and_buffers_to_ignore = [
+        self._ddp_params_and_buffers_to_ignore = [] if self.discriminator is None else [
             f"discriminator.{name}" for name, _ in self.discriminator.named_parameters()
         ] + [f"discriminator.{name}" for name, _ in self.discriminator.named_buffers()]
 
         # Learnable log-variance for uncertainty weighting
         self.logvar = nn.Parameter(torch.ones(size=()) * logvar_init)
 
-        self.perceptual_loss_fn = instantiate_from_config(perceptual_loss)
-        for param in self.perceptual_loss_fn.parameters():
-            param.requires_grad = False  # Frozen metric
+        self.perceptual_loss_fn = instantiate_from_config(perceptual_loss) if perceptual_loss else None
+        if self.perceptual_loss_fn is not None:
+            for param in self.perceptual_loss_fn.parameters():
+                param.requires_grad = False  # Frozen metric
 
     # ---- model -------------------------------------------------------------
     def encode(self, x, sample: bool = True):
@@ -470,6 +473,10 @@ class VAE(pl.LightningModule):
 
     def configure_optimizers(self):
         """Build both optimizers (and schedules) from their configs."""
+        if self.discriminator is None or self.perceptual_loss_fn is None or not self.optimizer_config \
+                or not self.disc_optimizer_config:
+            raise RuntimeError("this VAE was built without its discriminator, perceptual loss or optimizers "
+                               "(an inference-only slim checkpoint): train or resume from the full checkpoint")
         g_params = (
             list(self.encoder.parameters())
             + list(self.kl.parameters())

@@ -103,7 +103,8 @@ def load_model(checkpoint: str, model_config: str = None, device="cpu", use_ema:
             raise KeyError(f"EMA weights for unknown parameters: {sorted(unknown)[:5]}")
         state.update(ema)
     model.load_state_dict(state)
-    return model.eval().to(device), run_cfg, "ema" if ema else "raw"
+    # A slim checkpoint (latent_diffusion.export) has its EMA weights merged in and says so
+    return model.eval().to(device), run_cfg, "ema" if ema else ckpt.get("weights", "raw")
 
 
 def _accepts(target: str, param: str) -> bool:

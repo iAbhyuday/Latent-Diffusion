@@ -34,8 +34,8 @@ class VQVAE(pl.LightningModule):
         encoder: dict,
         decoder: dict,
         quantizer: dict,
-        perceptual_loss: dict,
-        optimizer: dict,
+        perceptual_loss: dict = None,
+        optimizer: dict = None,
         scheduler: dict = None,
     ):
         super().__init__()
@@ -49,7 +49,8 @@ class VQVAE(pl.LightningModule):
         self.pre_quant = nn.Conv2d(self.encoder.out_channels, self.vq.embed_dim, kernel_size=1)
         self.decoder = instantiate_from_config(decoder)
         self.post_quant = nn.Conv2d(self.vq.embed_dim, self.decoder.in_channels, kernel_size=1)
-        self.perceptual_loss = instantiate_from_config(perceptual_loss)
+        # Training-only: a slim checkpoint (scripts/slim_checkpoint.py) leaves it out
+        self.perceptual_loss = instantiate_from_config(perceptual_loss) if perceptual_loss else None
 
     def forward(self, input_image):
         z = self.encoder(input_image)
@@ -109,6 +110,9 @@ class VQVAE(pl.LightningModule):
         return total_loss
 
     def configure_optimizers(self):
+        if self.perceptual_loss is None or not self.optimizer_config:
+            raise RuntimeError("this VQVAE was built without its perceptual loss or optimizer "
+                               "(an inference-only slim checkpoint): train or resume from the full checkpoint")
         params = [p for p in self.parameters() if p.requires_grad]
         optimizer = instantiate_from_config(self.optimizer_config, params=params)
         if self.scheduler_config is None:
