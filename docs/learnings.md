@@ -40,7 +40,32 @@ context instead.
 is blocked outside NCCL. `pip install py-spy` in the Kaggle console, then
 `py-spy dump --pid <pid>` for each `main.py fit` process shows where.
 
-### 2. Stage 1 on faces tops out around 23 dB PSNR at f8
+### 2. Samples look broken while every loss is fine: the sampler clipped latents  ✅ fixed
+
+**Symptom:** text-LDM samples were patchy collages of face parts, some
+zoomed in or rotated sideways, while `val_loss` and all `val_loss_t*` bands
+fell smoothly (0.14 → 0.04 by epoch 12). Aligned, upright CelebA-HQ faces
+never look like that, so the model was not the problem.
+
+**Cause:** the sampler is a `DDIMScheduler` built from the noise scheduler's
+config, which did not set `clip_sample`, and diffusers defaults it to
+`True` (range 1.0). Every sampling step clamped the predicted clean latent to
+[-1, 1]. Scaled latents have std ~1 with tails to ~±7, so about a third of the
+values were cut off at each of the 50 steps, and the result drifted off the
+decoder's distribution. Validation never runs the sampler, so no loss curve
+could show it. Stable Diffusion sets `clip_sample: False` for this reason.
+Earlier COCO LDM samples had the same problem.
+
+**Fix:** `LatentDiffusion.make_sampler` turns `clip_sample` off (unless a
+`sampler` config sets it explicitly). In code, not configs, so existing
+checkpoints, which embed the old config, sample correctly too. Training is
+unaffected: it never used the sampler. A run's `val/samples` grids are only
+correct once the run itself uses the new code.
+
+**Lesson:** when samples look wrong but the losses look right, suspect the
+sampling path (scheduler defaults, scaling, decode), not the model.
+
+### 3. Stage 1 on faces tops out around 23 dB PSNR at f8
 
 `val_psnr` 18.7 → 22.8 dB over 30 epochs, then only +0.3 dB for 20 more
 (23.1 dB; 23.0 on 64 val faces with the EMA weights). With 16×16×8 latents for
