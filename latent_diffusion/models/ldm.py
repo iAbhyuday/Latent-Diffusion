@@ -350,13 +350,24 @@ class LatentDiffusion(pl.LightningModule):
 
     @torch.no_grad()
     def sample(self, num: int, generator: torch.Generator = None, steps: int = None, eta: float = 0.0,
-               prompts=None, guidance_scale: float = None):
+               prompts=None, guidance_scale: float = None, negative_prompt=None,
+               guidance_rescale: float = 0.0):
         """Generate ``num`` latents (unscaled, ready for ``decode``).
 
         For a conditioned model, ``prompts`` is one string per sample (a
         single string is repeated; none means unconditional samples), and
         ``guidance_scale`` (default: the model's) mixes the conditional and
         unconditional predictions: ``uncond + scale * (cond - uncond)``.
+
+        ``negative_prompt`` (a string, or one per sample) replaces the empty
+        prompt as ``uncond``, so guidance also pushes away from it (e.g.
+        "blurry, distorted face"). It has no effect at ``guidance_scale`` 1.
+
+        ``guidance_rescale`` (0 = off; ~0.7 typical) scales the guided
+        prediction back towards the conditional one's standard deviation,
+        then blends: ``rescale * rescaled + (1 - rescale) * guided``. It curbs
+        the over-saturated colours of high guidance scales (Lin et al. 2023,
+        "Common Diffusion Noise Schedules and Sample Steps are Flawed").
         """
         cond = uncond = None
         scale = self.guidance_scale if guidance_scale is None else float(guidance_scale)
@@ -369,8 +380,13 @@ class LatentDiffusion(pl.LightningModule):
                 raise ValueError(f"got {len(prompts)} prompts for {num} samples")
             cond = self.encode_text(prompts)
             if scale != 1.0:
-                uncond = self.encode_text([""] * num)
-        elif prompts is not None:
+                negative = "" if negative_prompt is None else negative_prompt
+                if isinstance(negative, str):
+                    negative = [negative] * num
+                if len(negative) != num:
+                    raise ValueError(f"got {len(negative)} negative prompts for {num} samples")
+                uncond = self.encode_text(negative)
+        elif prompts is not None or negative_prompt is not None:
             raise ValueError("this model is unconditional: prompts are not supported")
 
         sampler = self.make_sampler()
@@ -384,10 +400,22 @@ class LatentDiffusion(pl.LightningModule):
                 out_u, out_c = self.denoise(torch.cat([model_in, model_in]), torch.cat([t_batch, t_batch]),
                                             torch.cat([uncond, cond])).chunk(2)
                 out = out_u + scale * (out_c - out_u)
+                if guidance_rescale:
+                    out = self._rescale_guidance(out, out_c, guidance_rescale)
             else:
                 out = self.denoise(model_in, t_batch, cond)
             x = sampler.step(out, t, x, eta=eta, generator=generator).prev_sample
         return self.from_model_space(x)
+
+    @staticmethod
+    def _rescale_guidance(guided, cond, rescale: float):
+        """Guidance rescale (as diffusers' ``rescale_noise_cfg``): match the
+        per-sample std of the guided prediction to the conditional one's."""
+        dims = list(range(1, guided.ndim))
+        std_cond = cond.float().std(dim=dims, keepdim=True)
+        std_guided = guided.float().std(dim=dims, keepdim=True)
+        rescaled = guided.float() * (std_cond / std_guided)
+        return (rescale * rescaled + (1 - rescale) * guided.float()).to(guided.dtype)
 
     # ---- optimization ----------------------------------------------------------
     def configure_optimizers(self):
