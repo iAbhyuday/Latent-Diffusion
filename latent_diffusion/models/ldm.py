@@ -369,6 +369,22 @@ class LatentDiffusion(pl.LightningModule):
         the over-saturated colours of high guidance scales (Lin et al. 2023,
         "Common Diffusion Noise Schedules and Sample Steps are Flawed").
         """
+        cond, uncond, scale = self.guidance_inputs(num, prompts, guidance_scale, negative_prompt)
+        sampler = self.make_sampler()
+        sampler.set_timesteps(steps or self.num_inference_steps, device=self.device)
+        x = torch.randn((num, *self.latent_shape), generator=generator).to(self.device)
+        x = x * sampler.init_noise_sigma
+        x = self.denoise_loop(x, sampler, sampler.timesteps, cond, uncond, scale,
+                              guidance_rescale=guidance_rescale, eta=eta, generator=generator)
+        return self.from_model_space(x)
+
+    @torch.no_grad()
+    def guidance_inputs(self, num: int, prompts=None, guidance_scale: float = None, negative_prompt=None):
+        """Text embeddings for `sample` / `denoise_loop`: ``(cond, uncond, scale)``.
+
+        ``uncond`` is None when no unconditional pass is needed (scale 1, or an
+        unconditional model, where ``cond`` is None too).
+        """
         cond = uncond = None
         scale = self.guidance_scale if guidance_scale is None else float(guidance_scale)
         if self.conditional:
@@ -388,12 +404,19 @@ class LatentDiffusion(pl.LightningModule):
                 uncond = self.encode_text(negative)
         elif prompts is not None or negative_prompt is not None:
             raise ValueError("this model is unconditional: prompts are not supported")
+        return cond, uncond, scale
 
-        sampler = self.make_sampler()
-        sampler.set_timesteps(steps or self.num_inference_steps, device=self.device)
-        x = torch.randn((num, *self.latent_shape), generator=generator).to(self.device)
-        x = x * sampler.init_noise_sigma
-        for t in sampler.timesteps:
+    @torch.no_grad()
+    def denoise_loop(self, x, sampler, timesteps, cond=None, uncond=None, scale: float = 1.0,
+                     guidance_rescale: float = 0.0, eta: float = 0.0, generator=None, callback=None):
+        """Run ``sampler`` over ``timesteps`` from ``x`` (U-Net space), with
+        classifier-free guidance when ``uncond`` is given. ``callback(i, t, x,
+        x0)`` sees each new ``x`` and the sampler's prediction of the clean
+        latents ``x0`` (None if the sampler gives none), both in U-Net space.
+        Starting part-way down the schedule (noised real latents, fewer
+        timesteps) gives image-to-image editing."""
+        num = x.shape[0]
+        for i, t in enumerate(timesteps):
             model_in = sampler.scale_model_input(x, t)
             t_batch = torch.full((num,), int(t), device=self.device, dtype=torch.long)
             if uncond is not None:  # one batched pass for both predictions
@@ -404,8 +427,11 @@ class LatentDiffusion(pl.LightningModule):
                     out = self._rescale_guidance(out, out_c, guidance_rescale)
             else:
                 out = self.denoise(model_in, t_batch, cond)
-            x = sampler.step(out, t, x, eta=eta, generator=generator).prev_sample
-        return self.from_model_space(x)
+            step = sampler.step(out, t, x, eta=eta, generator=generator)
+            x = step.prev_sample
+            if callback is not None:
+                callback(i, t, x, getattr(step, "pred_original_sample", None))
+        return x
 
     @staticmethod
     def _rescale_guidance(guided, cond, rescale: float):
