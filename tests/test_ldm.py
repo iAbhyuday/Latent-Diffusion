@@ -386,6 +386,25 @@ def test_caption_dropout_rate():
     assert tiny_text_ldm(cond_drop_prob=0.0)._drop_captions(["a", "b"]) == ["a", "b"]
 
 
+def test_sampler_does_not_clip_latents():
+    # diffusers defaults to clip_sample=True, which clamps predicted latents to [-1, 1]
+    model = tiny_ldm()
+    assert model.noise_scheduler.config.clip_sample          # the default we must override
+    assert model.make_sampler().config.clip_sample is False
+
+    ddpm = {"target": "diffusers.DDPMScheduler", "params": {"num_train_timesteps": 1000}}
+    assert tiny_ldm(sampler=ddpm).make_sampler().config.clip_sample is False
+    explicit = {"target": "diffusers.DDIMScheduler",
+                "params": {"num_train_timesteps": 1000, "clip_sample": True}}
+    assert tiny_ldm(sampler=explicit).make_sampler().config.clip_sample is True   # explicit wins
+
+    # Samples can leave [-1, 1]: with clipping, a large prediction would be clamped
+    model = model.eval()
+    model.denoise = lambda x, t, cond=None: torch.zeros_like(x)   # x0 estimate = x / sqrt(alpha_bar)
+    x = model.to_model_space(model.sample(1, generator=torch.Generator().manual_seed(0), steps=3))
+    assert x.abs().max() > 1.0
+
+
 def test_guided_sampling_matches_cfg_formula():
     model = tiny_text_ldm().eval()
     prompts = ["a red bus", "a cat on a couch"]

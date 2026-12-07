@@ -30,7 +30,9 @@ class LatentDiffusion(pl.LightningModule):
         optimizer: optimizer config; the model passes the U-Net parameters.
         scheduler: optional LR schedule config (receives ``total_steps``).
         sampler: optional config for the sampling scheduler; default
-            ``DDIMScheduler`` built from the noise scheduler's config.
+            ``DDIMScheduler`` built from the noise scheduler's config. Either
+            way ``clip_sample`` is turned off unless the sampler config sets it
+            (see `make_sampler`).
         first_stage: ``{checkpoint, use_ema}`` of the stage-1 autoencoder used
             to decode samples. Loaded lazily and kept out of this model's
             checkpoints. Pin it (``hf://owner/repo@<revision>/...`` or a fixed
@@ -322,11 +324,29 @@ class LatentDiffusion(pl.LightningModule):
 
     # ---- sampling --------------------------------------------------------------
     def make_sampler(self):
-        if self.sampler_config:
-            return instantiate_from_config(self.sampler_config)
-        from diffusers import DDIMScheduler
+        """The sampling scheduler, with ``clip_sample`` off.
 
-        return DDIMScheduler.from_config(self.noise_scheduler.config)
+        diffusers schedulers default to ``clip_sample=True``: every step
+        clamps the predicted clean sample to [-1, 1]. That suits pixels, not
+        latents: scaled latents have std ~1 with tails well past 1, so each
+        step would cut off about a third of the values and push the sample
+        off the decoder's distribution (patchy, broken images while the
+        training loss looks fine). Stable Diffusion turns it off too. Done
+        here rather than in configs so checkpoints that embed the old config
+        sample correctly. A ``sampler`` config that sets ``clip_sample``
+        explicitly is left as written.
+        """
+        if self.sampler_config:
+            sampler = instantiate_from_config(self.sampler_config)
+            if "clip_sample" in (self.sampler_config.get("params") or {}):
+                return sampler
+        else:
+            from diffusers import DDIMScheduler
+
+            sampler = DDIMScheduler.from_config(self.noise_scheduler.config)
+        if getattr(sampler.config, "clip_sample", False):
+            sampler = type(sampler).from_config(sampler.config, clip_sample=False)
+        return sampler
 
     @torch.no_grad()
     def sample(self, num: int, generator: torch.Generator = None, steps: int = None, eta: float = 0.0,
